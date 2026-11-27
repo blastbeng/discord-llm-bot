@@ -1,6 +1,6 @@
-//! Telegram mirror of the WhatsApp bot.
+//! Telegram bot, mirroring the Discord bot's text features.
 //!
-//! Same commands and behaviour as the WhatsApp bot, sharing the same SQLite
+//! Same commands and behaviour as the Discord bot, sharing the same SQLite
 //! database and TTS cache. Uses teloxide (long polling) for an efficient,
 //! dependency-light setup. Gated by `TEL_ENABLED` — when false the process
 //! stays alive but idle (no polling, no processing) so the container stays
@@ -10,6 +10,7 @@ mod audio_effects;
 mod database;
 mod lang;
 mod llm;
+mod llm_chain;
 mod tts;
 
 use std::env;
@@ -23,7 +24,7 @@ use teloxide::types::{
     KeyboardMarkup, Message,
 };
 
-/// Shared application state, mirroring the WhatsApp bot's `AppState`.
+/// Shared application state, mirroring the Discord bot's `Data`.
 struct AppState {
     db_pool: sqlx::SqlitePool,
     lang: lang::Lang,
@@ -123,6 +124,7 @@ async fn main() {
     let token = env::var("TELOXIDE_TOKEN").expect("TELOXIDE_TOKEN must be set");
     let bot = Bot::new(token);
 
+    log::info!("LLM chain: {}", llm::describe());
     log::info!("telegram-bot: starting long-polling (enabled)");
 
     // Full dispatcher: messages (commands + plain text) AND callback queries
@@ -160,7 +162,7 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
 
     // Enforce the chat/group allowlist. When TEL_ALLOWED_CHATS is set, only
     // messages from the listed chat/group IDs are processed; everything else
-    // is ignored silently (mirrors the WhatsApp bot's allowed-groups filter).
+    // is ignored silently.
     if let Some(allowed) = &state.allowed_chats {
         if !allowed.contains(&chat_id.0) {
             log::debug!("telegram-bot: ignoring message from non-allowed chat {}", chat_id);
@@ -745,7 +747,7 @@ async fn cmd_translate(state: &AppState, args: &str) -> String {
 async fn cmd_joke(state: &AppState) -> String {
     // JokeAPI has no Italian jokes, so fetch English ones and translate to the
     // configured language via the LLM when needed. This keeps the joke in the
-    // language defined by LANG (see also the Discord/WhatsApp bots).
+    // language defined by LANG (see also the Discord bot).
     let joke_url = "https://v2.jokeapi.dev/joke/Any?lang=en&safe-mode&type=twopart&format=json";
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -843,9 +845,15 @@ async fn cmd_stats(state: &AppState) -> String {
     };
 
     let llm_status = if llm::is_configured() {
-        let endpoints = env::var("LLM_ENDPOINTS").unwrap_or_default();
-        let count = endpoints.split(',').filter(|s| !s.trim().is_empty()).count();
-        format!("{} {}", count, state.lang.endpoint_label)
+        // The chain: how many models (or provider surfaces) the bot may ask,
+        // plus the ones currently resting after repeated failures.
+        let count = llm::chain_len();
+        let mut status = format!("{} {}", count, state.lang.model_label);
+        let resting = llm::resting_report();
+        if !resting.is_empty() {
+            status.push_str(&format!("\n{resting}"));
+        }
+        status
     } else {
         state.lang.not_configured.clone()
     };

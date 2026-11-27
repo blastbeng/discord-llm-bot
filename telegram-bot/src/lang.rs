@@ -1,7 +1,7 @@
 use std::env;
 
 #[derive(Debug)]
-#[allow(dead_code)] // The wapp-bot only uses a subset of these fields (help_title)
+#[allow(dead_code)] // This bot only uses a subset of these fields (help_title)
 pub struct Lang {
     pub join_success: String,
     pub join_success_to_self: String,
@@ -65,7 +65,7 @@ pub struct Lang {
     pub ask_text_too_long: String,
     pub translate_usage: String,
     pub not_configured: String,
-    pub endpoint_label: String,
+    pub model_label: String,
     pub stats_title: String,
     pub stats_database: String,
     pub stats_cache: String,
@@ -181,7 +181,7 @@ impl Lang {
                 ask_text_too_long: "Question too long (max 500 characters).".to_string(),
                 translate_usage: "Usage: /translate <text> <target_lang>".to_string(),
                 not_configured: "Not configured".to_string(),
-                endpoint_label: "endpoint(s)".to_string(),
+                model_label: "model(s)".to_string(),
                 stats_title: "📊 Bot Statistics".to_string(),
                 stats_database: "Database".to_string(),
                 stats_cache: "TTS Cache".to_string(),
@@ -291,7 +291,7 @@ impl Lang {
                 ask_text_too_long: "Domanda troppo lunga (massimo 500 caratteri).".to_string(),
                 translate_usage: "Uso: /translate <testo> <lingua_destinazione>".to_string(),
                 not_configured: "Non configurato".to_string(),
-                endpoint_label: "endpoint".to_string(),
+                model_label: "modello/i".to_string(),
                 stats_title: "📊 Statistiche del Bot".to_string(),
                 stats_database: "Database".to_string(),
                 stats_cache: "Cache TTS".to_string(),

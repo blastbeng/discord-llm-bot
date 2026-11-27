@@ -1,5 +1,0 @@
-auth_state/
-node_modules/
-.git/
-Dockerfile*
-.dockerignore

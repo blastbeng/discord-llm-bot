@@ -5,6 +5,7 @@ mod error;
 mod generator;
 mod lang;
 mod llm;
+mod llm_chain;
 mod soundboard;
 mod tts;
 
@@ -1753,9 +1754,15 @@ async fn stats(ctx: Context<'_>) -> Result<(), Error> {
 
     // LLM status
     let llm_status = if llm::is_configured() {
-        let endpoints = std::env::var("LLM_ENDPOINTS").unwrap_or_default();
-        let count = endpoints.split(',').filter(|s| !s.trim().is_empty()).count();
-        format!("{} {}", count, ctx.data().lang.endpoint_label)
+        // The chain: how many models (or provider surfaces) the bot may ask,
+        // plus the ones currently resting after repeated failures.
+        let count = llm::chain_len();
+        let mut status = format!("{} {}", count, ctx.data().lang.model_label);
+        let resting = llm::resting_report();
+        if !resting.is_empty() {
+            status.push_str(&format!("\n{resting}"));
+        }
+        status
     } else {
         ctx.data().lang.not_configured.clone()
     };
@@ -3117,7 +3124,7 @@ async fn main() {
     }
 
     // Connect to SQLite database with proper error handling.
-    // Enable WAL mode + a busy timeout so the two bots (Discord and WhatsApp)
+    // Enable WAL mode + a busy timeout so the two bots (Discord and Telegram)
     // can safely share the same SQLite file without "database is locked" errors
     // when they write concurrently. WAL allows concurrent readers with one writer.
     use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -3736,6 +3743,8 @@ async fn main() {
         .register_songbird()
         .await
         .expect("Error creating client");
+
+    log::info!("LLM chain: {}", llm::describe());
 
     log::info!("Starting Discord client...");
     match client.start().await {

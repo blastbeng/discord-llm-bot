@@ -1,198 +1,303 @@
 # discord-llm-bot
 
-A voice TTS bot for Discord, with optional WhatsApp and Telegram bots, written in Rust (migrated from a Python implementation).
+Two chat bots (Discord and Telegram) written in Rust that turn text into spoken
+audio with a fixed, deliberately rude personality, and play it in a Discord
+voice channel or send it as a Telegram audio file.
 
-All bots share the same SQLite sentence database and MP3 TTS cache. The Discord bot plays TTS audio in voice channels; the WhatsApp and Telegram bots send TTS audio as messages.
+The Discord bot is the main product: slash commands, a real voice-channel
+connection (Serenity + Poise + Songbird), audio effects applied to the
+synthesised speech, automatic joining of occupied channels, occasional
+eavesdropping on live conversation, a MyInstants soundboard, and voice cloning.
+The Telegram bot mirrors the "text → speech" half over long polling.
+
+Both bots share one SQLite sentence database and one MP3 cache, mounted from the
+host, so the two front-ends reuse each other's generated audio and personality.
 
 ## Architecture
 
-The project runs as four Docker Compose services:
+| Service | Stack | Purpose |
+|---------|-------|---------|
+| `discord-llm-bot` | Rust — Serenity, Poise, Songbird, sqlx | Discord slash-command bot with voice playback |
+| `telegram-bot` | Rust — teloxide, sqlx | Telegram bot (long polling) that replies with text and audio files |
 
-| Service | Language | Purpose |
-|---------|----------|---------|
-| `discord-llm-bot` | Rust (Serenity/Poise/Songbird) | Discord slash-command bot with voice TTS |
-| `whatsapp-bridge` | Node.js (Baileys) | WhatsApp connection, forwards messages to the Rust bot, sends text/audio back |
-| `whatsapp-bot` | Rust (Axum) | HTTP webhook server that processes WhatsApp commands and shares the DB/TTS cache |
-| `telegram-bot` | Rust (teloxide) | Telegram bot (long polling) that processes commands and shares the DB/TTS cache |
+Two source trees build two independent binaries (`bot/` and `telegram-bot/`),
+each with its own Dockerfile (multi-stage, `cargo-chef` dependency caching,
+`debian:trixie-slim` runtime with `ffmpeg` and `praat`).
 
-All services share the mounted `./config` (SQLite DB) and `./audios` (TTS cache) volumes.
+Shared volumes:
 
-## Prerequisites
+- `./config` — the SQLite database (`config/discord-bot.sqlite3`) with the
+  sentence corpus and the voice-clone registry.
+- `./audios` — the generated MP3 cache (only when `SAVE_MP3_ON_DISK=true`).
+- `/tmp/discord-llm-bot` — temporary uploads and on-demand audio.
 
-- Docker + Docker Compose
-- A Discord bot token and bot application created in the [Discord Developer Portal](https://discord.com/developers/applications)
-- (Optional) WhatsApp: nothing external — [Baileys](https://github.com/WhiskeySockets/Baileys) connects using a QR code on first run
+### Text-to-speech pipeline
 
-## Setup
+1. `tts.rs` requests MP3 bytes from the Google Translate TTS endpoint (or from
+   fish.audio when a cloned voice is selected), retrying on transient failures.
+2. `audio_effects.rs` decodes the MP3, applies the requested effect
+   (`chipmunk`, `demon`, `woman`), renormalises the level and re-encodes the
+   result.
+3. `tts.rs` caches the file in `audios/` (named by a hash of voice + effect +
+   text) with ID3 metadata, so replaying the same sentence never calls the TTS
+   service again. With `SAVE_MP3_ON_DISK=false` the file goes to a temp path and
+   is deleted after playback.
+4. Songbird plays the file in the voice channel at the current volume, or the
+   Telegram bot uploads it as an audio file.
 
-1. **Discord bot config**
-   ```bash
-   cp .env.sample .env
-   # edit .env — set BOT_TOKEN, GUILD_ID, ADMIN_ID
-   ```
+A background task (`generator.rs`) walks the sentence database and pre-generates
+cached MP3s for the most used sentences, so the common phrases are instant.
 
-2. **WhatsApp config** (optional — leave disabled to skip)
-   ```bash
-   cp .env.wapp.sample .env.wapp
-   # edit .env.wapp — set WAPP_ENABLED=true to enable
-   ```
+### Sentence database
 
-3. **Telegram config** (optional — leave disabled to skip)
-   ```bash
-   cp .env.telegram.sample .env.telegram
-   # edit .env.telegram — set TEL_ENABLED=true and TELOXIDE_TOKEN
-   ```
+`database.rs` owns the SQLite schema and the sentence corpus:
 
-4. **Start everything**
-   ```bash
-   docker compose up -d --build
-   ```
+- `sentences` — the phrase pool, with `usage_count` / `last_used_at`.
+- On first start the table is populated from `config/sentences.txt`
+  (one sentence per line); later starts diff the file against the database and
+  insert or update changed rows.
+- `insert_sentence` upserts user-generated phrases, so new material learned at
+  runtime (LLM output, `/speak` text) feeds the personality pool.
+- `select_sentences_for_generation` and the weighted random selection used by
+  `/random` avoid repetitions while still favouring popular phrases.
 
-5. **Enable WhatsApp**: With `WAPP_ENABLED=true`, run `docker compose logs -f whatsapp-bridge` and scan the printed QR code once with the phone. The session is persisted in `wapp-bridge/auth_state/`.
+### LLM integration
 
-> **Note:** With `WAPP_ENABLED=false` (default) and `TEL_ENABLED=false` (default), the WhatsApp and Telegram services stay running but idle — they do not affect the Discord bot.
+`llm_chain.rs` is the only place that talks to a language model. It speaks the
+OpenAI-compatible `/v1/chat/completions` protocol, so any gateway works
+(LiteLLM, Ollama, OpenRouter, Groq, vLLM, …). Configuration:
 
-## Building
-
-The services pull their images from Docker Hub (`docker-compose.yml` uses
-`pull_policy: always` and has **no** build sections), so a normal
-`docker compose build`/`up` fetches the latest published images instead of
-rebuilding locally.
-
-> **Slow hardware (e.g. Raspberry Pi 5):** do **not** run `docker compose build`
-> to build all four services at once — it builds them **in parallel**, which
-> thrashes CPU/memory. Use the provided script, which handles everything **one
-> container at a time** and with BuildKit caching enabled.
-
-```bash
-# Pull the latest published images from Docker Hub (one at a time):
-./docker-build.sh
-
-# Build locally from source, then push to Docker Hub (updates local + remote):
-# Requires: docker login first (non-interactive)
-./docker-build.sh --force-local
-./docker-build.sh --force-local --no-cache   # force a full local rebuild
-
-# Handle only one service (pull, or build it with --force-local):
-./docker-build.sh telegram-bot
-./docker-build.sh --force-local telegram-bot
+```dotenv
+LLM_ENDPOINTS=http://gateway:4000/v1   # first entry wins
+LLM_API_KEYS=sk-...                    # first entry wins
+LLM_MODELS=openrouter/free,gemini/*,groq/*,ollama-cloud/*,cloudflare/*
 ```
 
-If `docker-build.sh` is not executable, run it with `bash docker-build.sh` (or
-`chmod +x docker-build.sh` once). The script forces sequential builds via
-`COMPOSE_PARALLEL_LIMIT=1` and enables BuildKit (`DOCKER_BUILDKIT=1`).
+`LLM_MODELS` is an **ordered chain**, comma-separated. Each entry is either:
 
-**To force a local build with plain `docker compose`** (e.g. to update only the
-local images without pushing), add the build override file:
+- a model id sent verbatim to the gateway (`openrouter/free`), or
+- a **provider surface** written `provider/*`, which is expanded at request time
+  into every model that provider exposes, read from the gateway catalogue
+  (`/v1/models` joined with `/v1/model/info`). The catalogue is cached for five
+  minutes; a failed read is retried after thirty seconds. Embedding and
+  audio-only entries are filtered out.
+
+For every request the module:
+
+1. Builds the candidate list, expanding surfaces and dropping model ids that are
+   currently resting.
+2. Orders candidates by observed health: models that recently answered come
+   first, unknown models in the middle (shuffled), recently failed models last.
+3. Tries them one by one within a per-ask attempt budget and a global deadline.
+   Per-request timeout, per-group attempt limits and a hard deadline keep a
+   broken gateway from stalling a command.
+4. On `finish_reason: length` it retries the same model with a larger token
+   budget (a small ladder, so reasoning models can finish their answer).
+5. Extracts the answer from either `content` or reasoning-model variants, retries
+   once without `response_format` if the gateway rejects JSON mode, and rejects
+   empty answers.
+
+**Exponential incremental blacklist.** Failures attributable to a model
+(timeout, 5xx, malformed/empty answer, 400/404/413/422) accumulate per model id
+and put it to rest for a backoff that starts at 30 s and doubles up to 12 h, with
+random jitter to avoid synchronised retries. Two consecutive attributable
+failures are needed in the normal case (one if the model already has a history);
+after 12 strikes it stays down. An hour without failures forgives the record
+(one strike is forgiven gradually), so a recovered model returns to service on
+its own. Errors that say nothing about the model are not counted: connection
+failures cost nothing, and a 429 (quota exhausted) only pauses that id for five
+minutes — no strike is charged. 401/402/403 (bad key, no credit, permission) are
+about the account, so they rest the whole provider surface for five minutes
+instead of blacklisting individual models one by one. Ids the gateway lists but
+that cannot answer a chat request (TTS, ASR, image, embedding endpoints — by
+declared mode or by unambiguous name) are filtered out of a surface before any
+request is spent on them.
+
+The module is shared by both bots (identical copy in each crate, no cross-crate
+dependency). `llm.rs` builds the task-specific prompts on top of it — answer,
+translate, goodbye, welcome, "here I am", eavesdrop — each with its own
+temperature, length limit and refusal detection. Prompts feed a sample of
+database sentences as few-shot style context, so every answer sounds like the
+bot's established personality. If no LLM is configured the bots degrade
+gracefully: automatic phrases fall back to random database sentences and LLM
+commands report that the feature is unavailable.
+
+## Running
+
+Images are built and published by GitHub Actions
+(`.github/workflows/docker.yml`): every push to `main` builds
+`blastbeng/discord-llm-bot:latest` and `blastbeng/telegram-llm-bot:latest` (plus
+a commit-SHA tag for rollbacks). Pull requests build without pushing. The compose
+file only pulls — there is no local build path.
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.build.yml build <service>
+cp .env.sample .env
+cp .env.telegram.sample .env.telegram
+# edit both files (tokens, admin ids, gateway, fish.audio key …)
+docker compose up -d
+docker compose logs -f discord-llm-bot
 ```
 
-The Rust Dockerfiles use `cargo-chef`, so the (large) dependency compilation is
-cached and only your source changes are recompiled on subsequent builds.
+Updating is `docker compose pull && docker compose up -d`.
 
-### Image names
+Repository secrets needed by the workflow: `DOCKERHUB_USERNAME` and
+`DOCKERHUB_TOKEN` (an access token with read/write scope).
 
-| Service          | Docker Hub image                         |
-|------------------|------------------------------------------|
-| Discord bot      | `blastbeng/discord-llm-bot:1.0.0`        |
-| Telegram bot     | `blastbeng/telegram-llm-bot:1.0.0`       |
-| WhatsApp bot     | `blastbeng/whatsapp-llm-bot:1.0.0`       |
-| WhatsApp bridge  | `blastbeng/whatsapp-bridge:1.0.0`        |
-
-## Discord Commands
+## Discord commands
 
 | Command | Description |
 |---------|-------------|
-| `/join` | Join your voice channel |
+| `/join` | Join the caller's voice channel |
 | `/leave` | Leave the voice channel |
-| `/stop` | Stop current playback |
-| `/speak <text> [voice] [effect]` | Speak text via TTS |
-| `/random [text] [voice] [effect]` | Play a random sentence (optionally search) |
-| `/ask <question> [voice] [effect]` | Ask an LLM (requires config) |
-| `/translate <text> <lang> [voice] [effect]` | Translate and speak via LLM |
-| `/joke [voice] [effect]` | Fetch and speak a random joke |
-| `/soundboard <search> [effect]` | Search MyInstants sounds, pick one from paginated results and play it |
+| `/stop` | Stop the current playback |
+| `/speak <text> [voice] [effect]` | Synthesise and play text |
+| `/random [search] [voice] [effect]` | Play a random sentence, optionally filtered by text |
+| `/ask <question> [voice] [effect]` | Ask the LLM and speak the answer |
+| `/translate <text> <lang> [voice] [effect]` | Translate via LLM, then speak |
+| `/joke [voice] [effect]` | Fetch a random joke and speak it |
+| `/soundboard <search> [effect]` | Search MyInstants and play a chosen sound |
 | `/audio <file>` | Play an uploaded audio file |
 | `/volume <0-100>` | Set playback volume |
-| `/stats` | Show bot statistics |
-| `/help` | Interactive help |
-| `/restart`, `/rename`, `/avatar` | Admin-only (parent server) |
+| `/stats` | Database, cache, CPU/RAM, uptime, LLM chain size |
+| `/help` | Interactive, categorised help |
+| `/createvoice`, `/myvoices`, `/deletevoice` | Voice cloning (see below) |
+| `/enable`, `/disable` | Toggle voice eavesdropping at runtime |
+| `/restart`, `/rename`, `/avatar` | Admin only, home guild only |
+| `/clone @user <name>` | Hidden owner-only command: record a user live and clone their voice |
 
-### Automatic voice-channel behaviour (optional)
+Every audio command accepts `effect=none|chipmunk|demon|woman|random` and an
+optional voice; `random` picks a real effect (or none) uniformly.
 
-Set `AUTO_JOIN_VOICE=true` to enable automatic voice handling:
+### Automatic voice behaviour (opt-in)
 
-- When a user joins a voice channel (and the bot has connect+speak permission),
-  the bot joins it — if it's disconnected, or switches to it if it was alone in
-  another channel (it never abandons people already in its channel).
-- When a user joins the channel the bot is in, the bot speaks a short, humorous
-  welcome phrase (generated by the LLM, or a random DB sentence if no LLM is
-  configured), with a randomly-chosen audio effect.
-- When the bot is left alone in a voice channel for `AUTO_JOIN_IDLE_DISCONNECT_SECS`
-  (default 120s), it disconnects automatically.
+With `AUTO_JOIN_VOICE=true`:
 
-## WhatsApp Commands
+- the bot joins a channel when a human joins it (if it has connect + speak
+  permission), and moves only when it would otherwise be left alone;
+- it speaks a short LLM-generated welcome when someone joins, and a goodbye when
+  someone leaves (`AUTO_JOIN_WELCOME` / `AUTO_JOIN_GOODBYE`);
+- it may announce itself on join (`AUTO_JOIN_HERE_I_AM`, throttled per user);
+- it disconnects after being alone for `AUTO_JOIN_IDLE_DISCONNECT_SECS`.
+
+### Voice eavesdropping (opt-in)
+
+With `VOICE_EAVESDROP_ENABLED=true` the bot periodically records a short snippet
+of a random speaker in its channel (Songbird voice receive), transcribes it with
+the fish.audio ASR endpoint, and sends the transcript plus username to the LLM so
+the roast reacts to what was actually said. Without a fish.audio key it still
+comments, based on the username alone. The interval is randomised between
+`VOICE_EAVESDROP_MIN_SECS` and `VOICE_EAVESDROP_MAX_SECS`, and `/enable` /
+`/disable` flip it without a restart.
+
+### Self-healing
+
+Two guards run before every playback: if a moderator voice-muted the bot it
+unmutes itself, and if the bot is under a guild timeout it clears its own
+timeout — each only when its role permissions allow it. This keeps the bot
+functional in servers where it holds elevated permissions.
+
+### Other behaviour
+
+- Per-user command cooldowns that answer with a randomised, in-character
+  "spam" line when a user fires commands too fast.
+- `sendable` text is truncated to 200 characters before TTS, matching the
+  command limit.
+- Refusal detection: answers that look like a model refusal are discarded and the
+  next model in the chain is tried, so a safety-tuned model in the chain cannot
+  break the bot's voice.
+
+## Telegram bot
+
+Long polling (no webhook, no public URL). One message handler, with short
+aliases:
 
 ```
-/speak <text> [--voice Google] [--effect none]
-/random [search] [--voice Google] [--effect none]
-/ask <question>
-/translate <text> <lang>
-/joke
+/speak <text> [--voice X] [--effect Y]     (/s)
+/random [search] [--voice X] [--effect Y]  (/r)
+/ask <question>                            (/a)
+/translate <text> <lang>                   (/t)
+/joke                                      (/j)
 /stats
-/help
+/myvoices
+/createvoice <name>   (attach an audio file)
+/deletevoice <name>
+/help                                      (/h, /start)
+/buttons            — reply keyboard with the common commands
 ```
 
-## Telegram Commands
+Any plain message that is not a command is treated as `/ask`. `TEL_ENABLED`
+must be `true` for the process to poll at all; when `false` the container stays
+alive but idle. `TEL_ALLOWED_CHATS` restricts the bot to a list of chat/group
+ids.
 
-The Telegram bot mirrors the WhatsApp bot's commands (long polling, no webhook needed):
+## Voices and effects
 
-```
-/speak <text> [--voice Google] [--effect none]
-/random [search] [--voice Google] [--effect none]
-/ask <question>
-/translate <text> <lang>
-/joke
-/stats
-/help
-```
+- **Voices**: `Google` (default, translate TTS) and any user-created clone.
+  `/random` and every automatic path always use Google; clones are opt-in only.
+- **Effects**: `chipmunk` (tape pitch-up), `demon` (down-shift plus low-pass),
+  `woman` (phase-vocoder M→F conversion with a spectral tilt and breathiness
+  layer). All effects are implemented in-process in `audio_effects.rs`; the
+  pitch/formant work uses the external `praat` binary when an effect needs
+  high-quality formant shifting, falling back to pure DSP when it is missing.
 
-> **Note:** In a private (direct) chat, sending a plain message without a command is
-> treated as an `/ask` query — the bot replies with an LLM answer. This only applies
-> to 1:1 chats; in groups, non-command messages are ignored to avoid noise.
+## Voice cloning (fish.audio)
 
-## Environment Variables
+Zero-shot cloning runs on the [fish.audio](https://fish.audio) cloud API, so no
+model is hosted locally. The bots keep only a name → model-id registry in the
+shared SQLite database; the cloud account holds the actual private models.
 
-**Discord (`.env`)**: `BOT_TOKEN`, `GUILD_ID`, `ADMIN_ID`, `LANG`, `LOG_LEVEL`, `TMP_DIR`, `SAVE_MP3_ON_DISK`, `MAX_AUDIO_FILE_SIZE_MB`, optional `AUTO_JOIN_VOICE`/`AUTO_JOIN_WELCOME`/`AUTO_JOIN_IDLE_DISCONNECT_SECS` (auto-voice behaviour, see above), plus LLM (`LLM_ENDPOINTS`, `LLM_API_KEYS`, `LLM_MODELS`).
+- `/createvoice <name>` with an attached 10–30 s clean speech sample registers a
+  new voice (fast train mode → usable immediately).
+- `/myvoices` lists them, `/deletevoice <name>` removes cloud model and registry
+  entry. Names are namespaced per owner (`discord:<id>`, `telegram:<id>`), so
+  different users can reuse the same name.
+- `FISH_AUDIO_API_KEY` enables the feature; without it the three commands reply
+  that cloning is unavailable. `FISH_AUDIO_TTS_MODEL` selects the synthesis
+  model, `FISH_AUDIO_BASE_URL` overrides the endpoint (testing only), and
+  `VOICECLONE_SHARED_OWNER` sets the fallback owner when no user context exists.
 
-**WhatsApp (`.env.wapp`)**: `WAPP_ENABLED`, `BRIDGE_PORT`, `WAPP_WEBHOOK_URL`, `WHATSAPP_ALLOWED_GROUPS`, `WAPP_WEBHOOK_PORT`, `WAPP_BRIDGE_URL`, plus the same shared DB/TTS/LLM settings.
+## Configuration
 
-**Telegram (`.env.telegram`)**: `TEL_ENABLED` (set to `true` to enable; when `false` the bot stays idle), `TELOXIDE_TOKEN` (from @BotFather), `TEL_ALLOWED_CHATS` (comma-separated chat/group IDs the bot is restricted to; empty = all chats allowed), plus the same shared DB/TTS/LLM settings.
+Everything is read from the process environment (`.env` for the Discord service,
+`env_file: .env.telegram` for Telegram). Both sample files document every
+variable; the highlights:
 
-## Voices & Effects
+| Variable | Purpose |
+|----------|---------|
+| `BOT_TOKEN`, `GUILD_ID`, `ADMIN_ID` | Discord token, home guild, admin user (Discord) |
+| `TEL_ENABLED`, `TELOXIDE_TOKEN`, `TEL_ALLOWED_CHATS` | Telegram switch, token, allowlist |
+| `LANG` | `ita` or `eng` — replies, prompts and TTS language |
+| `LOG_LEVEL` | `trace` … `error` |
+| `DATABASE_URL` | SQLite path, defaults to `sqlite:config/discord-bot.sqlite3` |
+| `TMP_DIR`, `SAVE_MP3_ON_DISK`, `MAX_AUDIO_FILE_SIZE_MB` | audio handling |
+| `LLM_ENDPOINTS`, `LLM_API_KEYS`, `LLM_MODELS` | gateway, key, model chain |
+| `LLM_TIMEOUT_MS`, `LLM_DEADLINE_MS` | per-request timeout, per-command deadline |
+| `LLM_ATTEMPTS_PER_ASK`, `LLM_ATTEMPTS_PER_GROUP` | attempt budgets |
+| `LLM_BLACKLIST_BASE_MS`, `LLM_BLACKLIST_MAX_MS`, `LLM_BLACKLIST_FORGIVE_MS` | backoff shape |
+| `LLM_GROW_STEPS` | steps of the token-grow ladder on truncated answers |
+| `AUTO_JOIN_*` | automatic join / welcome / goodbye / here-I-am / idle disconnect |
+| `VOICE_EAVESDROP_*` | eavesdrop switch and interval |
+| `FISH_AUDIO_*`, `VOICECLONE_SHARED_OWNER` | voice cloning |
 
-- **Voices**: Google by default. Optional per-user **voice cloning** (fish.audio cloud cloning + `clone:<name>` voices — see below).
-- **Effects**: `none`, `chipmunk`, `demon`, `woman` (female voice). Use `--effect random` to pick one at random.
+Nothing in the repository contains credentials: `.env`, `.env.telegram`,
+`config/` and `audios/` are git-ignored, and the workflow reads Docker Hub
+credentials from repository secrets.
 
-## Voice Cloning (fish.audio)
-
-All three bots support zero-shot voice cloning through the [fish.audio](https://fish.audio) cloud API (no local models — the Pi 5 is far too slow for decent local cloning). Cloned voices are private models on the shared fish.audio account; the bots only keep a name → model-id registry in the shared SQLite DB:
-
-- Create a voice from an uploaded sample with `/createvoice` (Discord can also live-record with the hidden owner-only `/clone @user <name>`).
-- List with `/myvoices`, delete with `/deletevoice` (removes both the cloud model and the local registry entry). Use a cloned voice explicitly with `--voice <name>` (or the slash command voice picker).
-- `/random` and every default/automatic audio path always use Google — cloned voices are strictly opt-in.
-- With an API key set, the Discord bot's eavesdrop feature records a short snippet of live voice, transcribes it via the fish.audio ASR endpoint, and roasts users based on what they actually said.
-
-Set `FISH_AUDIO_API_KEY` in the bot env files to enable the feature (see `.env.sample`).
-
-## Running without Docker (Discord only)
+## Development
 
 ```bash
-./build.sh        # or ./build.sh release
-./run.sh          # or ./run.sh release
+cd bot            # or telegram-bot
+cargo build
+cargo test
 ```
+
+`./build.sh` and `./run.sh` wrap `cargo build` / `cargo run` for the Discord bot
+(debug, release, clean, direct-run). The Docker images are produced by CI; a
+local `docker compose build` is intentionally not wired up.
+
+Both crates expose unit tests for the audio DSP (resampling, stretching, effects)
+and for the LLM chain (surface parsing, chain entries, response extraction,
+which failures count against a model).
 
 ## License
 

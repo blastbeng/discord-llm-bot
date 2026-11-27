@@ -1,12 +1,12 @@
 # Main compose file: services pull their images from Docker Hub.
-# To build locally from source instead, use:
-#   docker compose -f docker-compose.yml -f docker-compose.build.yml build <service>
-# or the provided ./docker-build.sh --force-local
+# Images are built and published by the GitHub Actions workflow
+# (.github/workflows/docker.yml) on every push to main, always tagged "latest".
 services:
   discord-llm-bot:
-    pull_policy: always
-    image: "blastbeng/discord-llm-bot:1.0.0"
+    pull_policy: if_not_present
+    image: "blastbeng/discord-llm-bot:latest"
     container_name: discord-bot
+    mem_limit: 512m
     network_mode: host
     environment:
       - PUID=1000
@@ -25,45 +25,11 @@ services:
       retries: 5
       start_period: 20s
 
-  # [TEMP-DISABLED] WhatsApp services are temporarily disabled. Uncomment to re-enable.
-  # whatsapp-bridge:
-  #   pull_policy: always
-  #   image: "blastbeng/whatsapp-bridge:1.0.0"
-  #   container_name: whatsapp-bridge
-  #   env_file: .env.wapp
-  #   volumes:
-  #     - "./wapp-bridge/auth_state:/app/auth_state"
-  #   restart: unless-stopped
-  #   healthcheck:
-  #     test: ["CMD-SHELL", "node -e \"require('http').get('http://localhost:3001/status',r=>{process.exit(r.statusCode===200?0:1)})\""]
-  #     interval: 30s
-  #     timeout: 10s
-  #     retries: 5
-  #     start_period: 30s
-  #
-  # whatsapp-bot:
-  #   pull_policy: always
-  #   image: "blastbeng/whatsapp-llm-bot:1.0.0"
-  #   container_name: whatsapp-bot
-  #   env_file: .env.wapp
-  #   volumes:
-  #     - "./config:/app/config"
-  #     - "./audios:/app/audios"
-  #     - "/tmp/discord-llm-bot:/tmp/discord-llm-bot"
-  #   depends_on:
-  #     - whatsapp-bridge
-  #   restart: unless-stopped
-  #   healthcheck:
-  #     test: ["CMD-SHELL", "pgrep -f wapp-bot || exit 1"]
-  #     interval: 30s
-  #     timeout: 10s
-  #     retries: 5
-  #     start_period: 20s
-
   telegram-bot:
-    pull_policy: always
-    image: "blastbeng/telegram-llm-bot:1.0.0"
+    pull_policy: if_not_present
+    image: "blastbeng/telegram-llm-bot:latest"
     container_name: telegram-bot
+    mem_limit: 512m
     env_file: .env.telegram
     volumes:
       - "./config:/app/config"

@@ -1,0 +1,70 @@
+name: docker
+
+# Builds the two bot images and publishes them to Docker Hub, always tagged
+# "latest" (plus the commit SHA, so a rollout can be pinned or rolled back).
+# docker-compose.yml on the host pulls those tags; there is no local build.
+#
+# A push to main is what the world runs, so main is the only branch that
+# publishes. Other branches and pull requests build without pushing, which
+# keeps a red branch from overwriting the image the host is about to pull.
+#
+# Requires two repository secrets: DOCKERHUB_USERNAME and DOCKERHUB_TOKEN
+# (a Docker Hub access token with read/write scope, not the account password).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: discord-llm-bot
+            context: ./bot
+          - image: telegram-llm-bot
+            context: ./telegram-bot
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - id: tags
+        name: Compute tags
+        run: |
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "value=blastbeng/${{ matrix.image }}:latest,blastbeng/${{ matrix.image }}:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=blastbeng/${{ matrix.image }}:ci-${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: ${{ steps.tags.outputs.value }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}

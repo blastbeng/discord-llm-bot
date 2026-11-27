@@ -1,5 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
+use crate::llm_chain;
+
 static LLM_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 /// A reqwest DNS resolver that resolves hostnames to IPv4 addresses only.
@@ -38,56 +40,26 @@ fn llm_client() -> &'static reqwest::Client {
     })
 }
 
-/// A single LLM provider endpoint configuration.
-struct LlmEndpoint {
-    base_url: String,
-    api_key: String,
-    model: String,
-}
-
-/// Check if any LLM endpoints are configured.
+/// Whether a gateway and a model chain are configured. All the transport lives
+/// in `llm_chain`: this module only builds prompts and reads answers.
 pub fn is_configured() -> bool {
-    !get_endpoint_configs().is_empty()
+    llm_chain::is_configured()
 }
 
-/// Parse endpoints with proper indexing for api_keys.
-fn get_endpoint_configs() -> Vec<LlmEndpoint> {
-    let endpoints: Vec<String> = std::env::var("LLM_ENDPOINTS")
-        .unwrap_or_default()
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+/// How many entries the configured model chain has (a provider surface such as
+/// `gemini/*` counts once, before expansion). Shown by `/stats`.
+pub fn chain_len() -> usize {
+    llm_chain::chain_len()
+}
 
-    let api_keys: Vec<String> = std::env::var("LLM_API_KEYS")
-        .unwrap_or_default()
-        .split(',')
-        .map(|s| s.trim().to_string())
-        // Filter empty entries so an unset LLM_API_KEYS results in an empty
-        // vec and the per-endpoint "ollama" default below is used (instead of
-        // the empty string, which would send an empty Authorization header).
-        .filter(|s| !s.is_empty())
-        .collect();
+/// The configured chain, safe to log: gateway URL and entries, never the key.
+pub fn describe() -> String {
+    llm_chain::describe()
+}
 
-    let models: Vec<String> = std::env::var("LLM_MODELS")
-        .unwrap_or_default()
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if endpoints.is_empty() || models.is_empty() {
-        return Vec::new();
-    }
-
-    let n = endpoints.len().min(models.len());
-    (0..n)
-        .map(|i| LlmEndpoint {
-            base_url: endpoints[i].clone(),
-            api_key: api_keys.get(i).cloned().unwrap_or_else(|| "ollama".to_string()),
-            model: models[i].clone(),
-        })
-        .collect()
+/// Which models are benched right now (empty when none is). Shown by `/stats`.
+pub fn resting_report() -> String {
+    llm_chain::resting_report()
 }
 
 // ── Structured JSON protocol for phrase generation ────────────────────────
@@ -384,14 +356,6 @@ fn truncate_for_tts(s: String) -> String {
     }
 }
 
-/// Generate a response from the LLM using the user's question and
-/// database sentences as context. Rotates through configured endpoints
-/// on rate-limit (429) or connection errors, trying the next provider.
-///
-/// The system prompt instructs the LLM to act as a Discord voice bot
-/// that speaks in the style of the sentences stored in the database,
-/// and to keep responses short (one line, max 200 chars) since they
-/// will be converted to speech via TTS.
 /// A conversation message for the LLM (role + content).
 #[derive(Clone)]
 pub struct ConversationMessage {
@@ -399,16 +363,42 @@ pub struct ConversationMessage {
     pub content: String,
 }
 
+/// Ask the model chain one question.
+///
+/// The transport, the model blacklist, the timeouts and the "room to think"
+/// ladder all live in `llm_chain`; a feature function here only builds the
+/// prompt and reads the answer, so there is exactly one place that knows how a
+/// model is chosen and how a broken one is benched.
+async fn gateway(
+    messages: Vec<serde_json::Value>,
+    temperature: f64,
+    json: bool,
+    label: &str,
+) -> Result<String, String> {
+    llm_chain::chat(llm_chain::ChatRequest {
+        messages: &messages,
+        max_tokens: 500,
+        temperature,
+        json,
+        label,
+    })
+    .await
+}
+
+/// Generate a response from the LLM using the user's question and
+/// database sentences as context. The chain walk (which model, in which order,
+/// and how a broken one is benched) lives in `llm_chain`.
+///
+/// The system prompt instructs the LLM to act as a Telegram voice bot
+/// that speaks in the style of the sentences stored in the database,
+/// and to keep responses short (one line, max 200 chars) since they
+/// will be converted to speech via TTS.
 pub async fn ask(
     question: &str,
     db_sentences: &[String],
     bot_nickname: &str,
     history: &[ConversationMessage],
 ) -> Result<String, String> {
-    let endpoints = get_endpoint_configs();
-    if endpoints.is_empty() {
-        return Err("No LLM endpoints configured".to_string());
-    }
 
     // Web search: give the LLM fresh web context for the question (MCP
     // gateway first, then SearXNG direct, then DuckDuckGo). Failures are
@@ -482,178 +472,26 @@ pub async fn ask(
     let enriched_question = format!("{question}{web_context}{lang_reminder}");
     messages.push(serde_json::json!({"role": "user", "content": enriched_question}));
 
-    let client = llm_client();
-    let mut last_error = String::new();
+    let raw = gateway(messages, 0.7, true, "ask").await?;
 
-    for (i, endpoint) in endpoints.iter().enumerate() {
-        let url = format!("{}/chat/completions", endpoint.base_url.trim_end_matches('/'));
-
-        let body = serde_json::json!({
-            "model": endpoint.model,
-            "messages": messages,
-            "stream": false,
-            "temperature": 0.7,
-            "response_format": {"type": "json_object"},
-            // Generous token budget: reasoning models (e.g. gpt-oss:20b-cloud)
-            // spend a lot on their internal chain-of-thought before the final
-            // answer. A too-low max_tokens makes them exhaust the budget on
-            // reasoning and return an empty "content" field. The response is
-            // truncated to 200 chars for TTS afterwards anyway.
-            "max_tokens": 500
-        });
-
-        // Reasoning models (e.g. gpt-oss:20b-cloud) intermittently return an HTTP
-        // 200 with empty content because their chain-of-thought exhausts the token
-        // budget. Retry the same endpoint a couple of times before moving on.
-        let mut empty_retries: u32 = 0;
-        const MAX_EMPTY_RETRIES: u32 = 2;
-
-        let attempt = loop {
-            log::info!(
-                "llm::ask: trying endpoint {}/{} (model: {}, url: {})",
-                i + 1,
-                endpoints.len(),
-                endpoint.model,
-                url
-            );
-
-            let resp = client
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .header("Authorization", format!("Bearer {}", endpoint.api_key))
-                .json(&body)
-                .send()
-                .await;
-
-            match resp {
-                Ok(r) => {
-                    let status = r.status();
-
-                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                        log::warn!(
-                            "llm::ask: endpoint {} returned 429 (rate limited), trying next",
-                            endpoint.base_url
-                        );
-                        break Err(format!("Rate limited at {}", endpoint.base_url));
-                    }
-
-                    if !status.is_success() {
-                        let body_text = r.text().await.unwrap_or_default();
-                        log::warn!(
-                            "llm::ask: endpoint {} returned status {}: {}",
-                            endpoint.base_url, status, body_text
-                        );
-                        break Err(format!("HTTP {} at {}: {}", status, endpoint.base_url, body_text));
-                    }
-
-                    let json: serde_json::Value = match r.json().await {
-                        Ok(j) => j,
-                        Err(e) => {
-                            log::warn!(
-                                "llm::ask: failed to parse JSON from {}: {}",
-                                endpoint.base_url, e
-                            );
-                            break Err(format!("JSON parse error at {}: {}", endpoint.base_url, e));
-                        }
-                    };
-
-                    // Extract the response text from OpenAI-compatible format:
-                    // choices[0].message.content
-                    let content = json
-                        .get("choices")
-                        .and_then(|c| c.get(0))
-                        .and_then(|c| c.get("message"))
-                        .and_then(|m| m.get("content"))
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("");
-
-                    if content.is_empty() {
-                        // Log the raw response body — for reasoning models the
-                        // "reasoning" field often explains why content is empty
-                        // (e.g. token budget exhausted on chain-of-thought).
-                        log::warn!(
-                            "llm::ask: endpoint {} returned empty content, raw body: {}",
-                            endpoint.base_url,
-                            json
-                        );
-                        empty_retries += 1;
-                        if empty_retries <= MAX_EMPTY_RETRIES {
-                            log::warn!(
-                                "llm::ask: endpoint {} returned empty content, retrying (attempt {}/{})",
-                                endpoint.base_url, empty_retries, MAX_EMPTY_RETRIES
-                            );
-                            continue;
-                        }
-                        log::warn!(
-                            "llm::ask: endpoint {} returned empty content after {} retries, trying next",
-                            endpoint.base_url, MAX_EMPTY_RETRIES
-                        );
-                        break Err(format!("Empty response at {}", endpoint.base_url));
-                    }
-
-                    match process_phrase_response(content, "", 1) {
-                        PhraseOutcome::Ok(cleaned) => {
-                            log::info!(
-                                "llm::ask: success from endpoint {} (model: {}, response length: {})",
-                                endpoint.base_url,
-                                endpoint.model,
-                                cleaned.len()
-                            );
-                            break Ok(cleaned);
-                        }
-                        PhraseOutcome::Refused => {
-                            // The LLM refused — terminal, never speak it and
-                            // never persist it (it would poison the shared
-                            // sentence database and resurface via /random).
-                            log::warn!(
-                                "llm::ask: endpoint {} refused the request, skipping ask",
-                                endpoint.base_url
-                            );
-                            break Ok(REFUSAL_PREFIX.to_string() + "ask");
-                        }
-                        PhraseOutcome::Invalid => {
-                            empty_retries += 1;
-                            if empty_retries <= MAX_EMPTY_RETRIES {
-                                log::warn!(
-                                    "llm::ask: endpoint {} returned garbage/invalid response, retrying (attempt {}/{})",
-                                    endpoint.base_url, empty_retries, MAX_EMPTY_RETRIES
-                                );
-                                continue;
-                            }
-                            break Err(format!("Invalid/garbage response at {}", endpoint.base_url));
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::warn!(
-                        "llm::ask: endpoint {} connection failed (URL: {}), error: {}, trying next",
-                        endpoint.base_url, url, e
-                    );
-                    break Err(format!("Connection error at {}: {}", endpoint.base_url, e));
-                }
-            }
-        };
-
-        match attempt {
-            Ok(response) => return Ok(response),
-            Err(e) => {
-                last_error = e;
-                continue;
-            }
+    match process_phrase_response(&raw, "", 1) {
+        PhraseOutcome::Ok(cleaned) => Ok(cleaned),
+        PhraseOutcome::Refused => {
+            // The model refused: that is terminal. Never speak the boilerplate
+            // and never try to talk another model around it.
+            log::warn!("llm::ask: the model refused the request, skipping the answer");
+            Ok(REFUSAL_PREFIX.to_string() + "ask")
+        }
+        PhraseOutcome::Invalid => {
+            Err("llm::ask: garbage/invalid answer from the gateway".to_string())
         }
     }
-
-    Err(format!("All LLM endpoints failed. Last error: {}", last_error))
 }
 
 /// Translate text to the target language using the LLM.
-/// Uses the same endpoint rotation as `ask`. The system prompt
-/// instructs the LLM to translate without adding commentary.
+/// Uses the same chain as `ask`. The system prompt instructions
+/// tell the LLM to translate without adding commentary.
 pub async fn translate(text: &str, target_lang: &str) -> Result<String, String> {
-    let endpoints = get_endpoint_configs();
-    if endpoints.is_empty() {
-        return Err("No LLM endpoints configured".to_string());
-    }
 
     let lang = std::env::var("LANG").unwrap_or_else(|_| "ita".to_string());
     let bot_lang = match lang.as_str() {
@@ -668,132 +506,23 @@ pub async fn translate(text: &str, target_lang: &str) -> Result<String, String> 
         output it unchanged. The bot's interface language is {bot_lang}."
     );
 
-    let client = llm_client();
-    let mut last_error = String::new();
-
-    for (i, endpoint) in endpoints.iter().enumerate() {
-        let url = format!("{}/chat/completions", endpoint.base_url.trim_end_matches('/'));
-
-        let body = serde_json::json!({
-            "model": endpoint.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": text}
-            ],
-            "stream": false,
-            "temperature": 0.3,
-            // Generous budget for reasoning models (see ask for details).
-            "max_tokens": 500
-        });
-
-        // Reasoning models intermittently return empty content — retry the same
-        // endpoint a couple of times before moving on (see ask for details).
-        let mut empty_retries: u32 = 0;
-        const MAX_EMPTY_RETRIES: u32 = 2;
-
-        let attempt = loop {
-            log::info!(
-                "llm::translate: trying endpoint {}/{} (model: {}, url: {})",
-                i + 1,
-                endpoints.len(),
-                endpoint.model,
-                url
-            );
-
-            let resp = client
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .header("Authorization", format!("Bearer {}", endpoint.api_key))
-                .json(&body)
-                .send()
-                .await;
-
-            match resp {
-                Ok(r) => {
-                    let status = r.status();
-
-                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                        log::warn!("llm::translate: endpoint {} returned 429, trying next", endpoint.base_url);
-                        break Err(format!("Rate limited at {}", endpoint.base_url));
-                    }
-
-                    if !status.is_success() {
-                        let body_text = r.text().await.unwrap_or_default();
-                        log::warn!("llm::translate: endpoint {} returned {}: {}", endpoint.base_url, status, body_text);
-                        break Err(format!("HTTP {} at {}", status, endpoint.base_url));
-                    }
-
-                    let json: serde_json::Value = match r.json().await {
-                        Ok(j) => j,
-                        Err(e) => {
-                            break Err(format!("JSON parse error at {}: {}", endpoint.base_url, e));
-                        }
-                    };
-
-                    let content = json
-                        .get("choices")
-                        .and_then(|c| c.get(0))
-                        .and_then(|c| c.get("message"))
-                        .and_then(|m| m.get("content"))
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("");
-
-                    if content.is_empty() {
-                        // Log the raw response body — for reasoning models the
-                        // "reasoning" field often explains why content is empty.
-                        log::warn!(
-                            "llm::translate: endpoint {} returned empty content, raw body: {}",
-                            endpoint.base_url,
-                            json
-                        );
-                        empty_retries += 1;
-                        if empty_retries <= MAX_EMPTY_RETRIES {
-                            log::warn!(
-                                "llm::translate: endpoint {} returned empty content, retrying (attempt {}/{})",
-                                endpoint.base_url, empty_retries, MAX_EMPTY_RETRIES
-                            );
-                            continue;
-                        }
-                        break Err(format!("Empty response at {}", endpoint.base_url));
-                    }
-
-                    let cleaned = content.trim().trim_matches('"').trim_matches('\'').trim().to_string();
-
-                    if cleaned.is_empty() {
-                        break Err(format!("Empty response after cleanup at {}", endpoint.base_url));
-                    }
-
-                    log::info!("llm::translate: success from {} (length: {})", endpoint.base_url, cleaned.len());
-
-                    let truncated = if cleaned.chars().count() > 200 {
-                        let s: String = cleaned.chars().take(200).collect();
-                        format!("{}...", s)
-                    } else {
-                        cleaned
-                    };
-
-                    break Ok(truncated);
-                }
-                Err(e) => {
-                    log::warn!(
-                        "llm::translate: endpoint {} connection failed (URL: {}), error: {}, trying next",
-                        endpoint.base_url, url, e
-                    );
-                    break Err(format!("Connection error at {}: {}", endpoint.base_url, e));
-                }
-            }
-        };
-
-        match attempt {
-            Ok(response) => return Ok(response),
-            Err(e) => {
-                last_error = e;
-                continue;
-            }
-        }
+    let messages = vec![
+        serde_json::json!({"role": "system", "content": system_prompt}),
+        serde_json::json!({"role": "user", "content": text}),
+    ];
+    let raw = gateway(messages, 0.3, false, "translate").await?;
+    let cleaned = raw.trim().trim_matches('"').trim_matches('\'').trim().to_string();
+    if cleaned.is_empty() {
+        return Err("llm::translate: empty answer from the gateway".to_string());
     }
-
-    Err(format!("All LLM endpoints failed. Last error: {}", last_error))
+    log::info!("llm::translate: success (length: {})", cleaned.len());
+    let truncated = if cleaned.chars().count() > 200 {
+        let s: String = cleaned.chars().take(200).collect();
+        format!("{s}...")
+    } else {
+        cleaned
+    };
+    Ok(truncated)
 }
 
 // ─── Web search (MCP gateway + fallbacks) ─────────────────────────
