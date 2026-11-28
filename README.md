@@ -127,8 +127,10 @@ commands report that the feature is unavailable.
 Images are built and published by GitHub Actions
 (`.github/workflows/docker.yml`): every push to `main` builds
 `blastbeng/discord-llm-bot:latest` and `blastbeng/telegram-llm-bot:latest` (plus
-a commit-SHA tag for rollbacks). Pull requests build without pushing. The compose
-file only pulls — there is no local build path.
+a commit-SHA tag for rollbacks). Each image is multi-arch (amd64 + arm64): both
+architectures are built on native runners and merged into one manifest. A manual
+run from `main` publishes as well; pull requests build without pushing. The
+compose file only pulls — there is no local build path.
 
 ```bash
 cp .env.sample .env
