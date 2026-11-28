@@ -4,6 +4,10 @@ name: docker
 # "latest" (plus the commit SHA, so a rollout can be pinned or rolled back).
 # docker-compose.yml on the host pulls those tags; there is no local build.
 #
+# Each architecture is built on a native runner (no QEMU: Rust compiles are
+# slow enough already) and pushed by digest; a final job stitches the digests
+# into one multi-arch manifest per image.
+#
 # main is what the world runs, so main is the only branch that publishes: a
 # push to main and a manual dispatch from main both push. Other branches and
 # pull requests build without pushing, which keeps a red branch from
@@ -27,8 +31,8 @@ permissions:
 
 jobs:
   build:
-    name: ${{ matrix.image }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.image }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -36,8 +40,24 @@ jobs:
         include:
           - image: discord-llm-bot
             context: ./bot
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - image: discord-llm-bot
+            context: ./bot
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
           - image: telegram-llm-bot
             context: ./telegram-bot
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - image: telegram-llm-bot
+            context: ./telegram-bot
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
 
@@ -50,22 +70,91 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - id: tags
-        name: Compute tags
-        run: |
-          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            echo "value=blastbeng/${{ matrix.image }}:latest,blastbeng/${{ matrix.image }}:${{ github.sha }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "value=blastbeng/${{ matrix.image }}:ci-${{ github.sha }}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - uses: docker/build-push-action@v6
+      # On main the image is only pushed as a digest: the manifest job below
+      # turns the per-architecture digests into :latest and :<sha>.
+      - name: Build and push digest (${{ matrix.platform }})
+        if: github.ref == 'refs/heads/main'
+        id: build
+        uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
-          push: ${{ github.ref == 'refs/heads/main' }}
-          tags: ${{ steps.tags.outputs.value }}
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=blastbeng/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+          # no provenance: the digest must be the image manifest itself, not an
+          # index wrapping it plus an attestation manifest
+          provenance: false
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Build (${{ matrix.platform }}, no publish)
+        if: github.ref != 'refs/heads/main'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Record digest
+        if: github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p digests
+          echo "blastbeng/${{ matrix.image }}@${{ steps.build.outputs.digest }}" \
+            > "digests/${{ matrix.image }}-${{ matrix.arch }}.txt"
+          cat "digests/${{ matrix.image }}-${{ matrix.arch }}.txt"
+
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: digests
+          retention-days: 1
+
+  manifest:
+    name: ${{ matrix.image }} manifest
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [discord-llm-bot, telegram-llm-bot]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-${{ matrix.image }}-*
+          merge-multiple: true
+          path: digests
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create multi-arch manifest
+        run: |
+          set -euo pipefail
+          sources=()
+          for file in digests/*.txt; do
+            read -r digest < "${file}"
+            sources+=("${digest}")
+          done
+          printf 'merging: %s\n' "${sources[@]}"
+          docker buildx imagetools create \
+            --tag "blastbeng/${{ matrix.image }}:latest" \
+            --tag "blastbeng/${{ matrix.image }}:${GITHUB_SHA}" \
+            "${sources[@]}"
+
+      - name: Inspect manifest
+        run: docker buildx imagetools inspect "blastbeng/${{ matrix.image }}:latest"
