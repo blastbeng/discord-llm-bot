@@ -285,6 +285,7 @@ pub async fn channel_scanner_loop(ctx: serenity::Context, shared: AutoJoinShared
                             Ok(p) if p.connect() && p.speak() => {
                                 log::info!("auto_join: scanner found {} humans in channel {}, joining...", human_count, channel_id);
                                 let _ = manager.join(guild_id, channel_id).await;
+                                crate::voice_health::note_join(guild_id.get());
                                 log::info!("auto_join: scanner joined channel {}", channel_id);
                                 // The bot just barged in on its own — announce it.
                                 speak_here_i_am_impl(&cache, &shared, &db_pool, &volume, guild_id, channel_id).await;
@@ -381,6 +382,7 @@ async fn join_channel(
 ) {
     if let Some(manager) = songbird::get(ctx).await {
         let _ = manager.join(guild_id, channel_id).await;
+        crate::voice_health::note_join(guild_id.get());
     }
 }
 
@@ -405,6 +407,7 @@ pub async fn switch_to(
         .join(guild_id, target)
         .await
         .map_err(|e| format!("join failed: {e}"))?;
+    crate::voice_health::note_join(guild_id.get());
     Ok(())
 }
 

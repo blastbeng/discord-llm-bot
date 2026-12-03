@@ -11,6 +11,7 @@ mod tts;
 
 mod voice_capture;
 mod voice_eavesdrop;
+mod voice_health;
 mod voice_mute;
 mod voice_timeout;
 use error::{ErrorTracker, Logger};
@@ -267,6 +268,47 @@ async fn check_speak_permission(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+/// Rebuild a voice connection that songbird still reports as alive but whose
+/// websocket is dead (see [`voice_health`]). Only acts when the session is
+/// stale *and* nothing is playing, so ongoing audio is never cut. Returns
+/// `true` when a fresh connection was established.
+pub async fn refresh_voice_if_stale(
+    manager: &songbird::Songbird,
+    guild_id: serenity::GuildId,
+    channel_id: serenity::ChannelId,
+) -> bool {
+    if !voice_health::needs_refresh(guild_id.get()) {
+        return false;
+    }
+    let idle = manager
+        .get(guild_id)
+        .is_some_and(|h| h.try_lock().map(|g| g.queue().current().is_none()).unwrap_or(false));
+    if !idle {
+        return false;
+    }
+
+    log::warn!(
+        "voice: recycling stale session in guild {} (channel {}) before playback",
+        guild_id, channel_id
+    );
+    match tokio::time::timeout(std::time::Duration::from_secs(8), manager.remove(guild_id)).await {
+        Ok(Ok(())) => {}
+        other => log::warn!("voice: recycle: remove failed or timed out: {:?}", other),
+    }
+    match manager.join(guild_id, channel_id).await {
+        Ok(_) => {
+            voice_health::note_join(guild_id.get());
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            log::info!("voice: fresh session established in guild {}", guild_id);
+            true
+        }
+        Err(e) => {
+            log::error!("voice: recycle: rejoin failed: {:?}", e);
+            false
+        }
+    }
+}
+
 async fn connect_bot_by_voice_client(
     ctx: Context<'_>,
     channel_id: serenity::ChannelId,
@@ -296,8 +338,14 @@ async fn connect_bot_by_voice_client(
     if let Some(handler_lock) = manager.get(guild_id) {
         let handler = handler_lock.lock().await;
         if let Some(current_channel) = handler.current_channel() {
-            // Bot is already in the target channel — nothing to do
+            // Bot is already in the target channel. It may still be a zombie
+            // session (dead voice websocket), so recycle it if stale before
+            // deciding that there is nothing to do.
             if current_channel.0.get() == channel_id.get() {
+                drop(handler);
+                if refresh_voice_if_stale(&manager, guild_id, channel_id).await {
+                    return Ok(());
+                }
                 log::info!("connect_bot_by_voice_client: bot already in channel {}", channel_id);
                 return Ok(());
             }
@@ -333,6 +381,7 @@ async fn connect_bot_by_voice_client(
 
     log::info!("connect_bot_by_voice_client: joining channel {}", channel_id);
     let _handler_lock = manager.join(guild_id, channel_id).await?;
+    voice_health::note_join(guild_id.get());
     // Wait for connection to establish
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     Ok(())
@@ -389,6 +438,8 @@ pub async fn play_with_volume(
     volume: &std::sync::Arc<std::sync::Mutex<f32>>,
     guild_id: serenity::GuildId,
 ) {
+    crate::voice_health::note_activity(guild_id.get());
+    crate::voice_health::install_diagnostics(handler, guild_id.get());
     crate::voice_mute::ensure_bot_not_muted(ctx, guild_id).await;
     crate::voice_timeout::ensure_bot_not_timed_out(ctx, guild_id).await;
     let track_handle = handler.play_only(source.into());
@@ -2155,6 +2206,8 @@ async fn voice_capture_finish(
     {
         let mut handler = handler_lock.lock().await;
         handler.remove_all_global_events();
+        // This also removed the voice diagnostics installed by play_with_volume.
+        voice_health::reset_diagnostics(guild_id.get());
         // Restore the cheaper default decode mode.
         let mut cfg = handler.config().clone();
         cfg.decode_mode = songbird::driver::DecodeMode::Decrypt;
@@ -2666,7 +2719,10 @@ async fn play_soundboard_item(
         current
     };
     match bot_channel {
-        Some(c) if c == channel_id => {}
+        Some(c) if c == channel_id => {
+            // Already there: rebuild the connection first if it is a zombie.
+            refresh_voice_if_stale(&manager, guild_id, channel_id).await;
+        }
         Some(c) => {
             let humans = ctx
                 .cache
@@ -2689,9 +2745,11 @@ async fn play_soundboard_item(
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
             let _ = manager.join(guild_id, channel_id).await;
+            voice_health::note_join(guild_id.get());
         }
         None => {
             let _ = manager.join(guild_id, channel_id).await;
+            voice_health::note_join(guild_id.get());
         }
     }
 
@@ -3442,6 +3500,13 @@ async fn main() {
                                             return Ok(());
                                         }
                                     };
+                                    // The bot may still be "in channel" as a zombie
+                                    // (dead voice websocket): rebuild the session first.
+                                    if let Some(bot_channel) = manager.get(guild_id).and_then(|h| {
+                                        h.try_lock().ok().and_then(|g| g.current_channel())
+                                    }).map(|c| serenity::ChannelId::new(c.0.get())) {
+                                        refresh_voice_if_stale(&manager, guild_id, bot_channel).await;
+                                    }
                                     if let Some(handler_lock) = manager.get(guild_id) {
                                         let mut handler = handler_lock.lock().await;
                                         // Check if bot is still connected
@@ -3451,6 +3516,7 @@ async fn main() {
                                                 .and_then(|g| g.voice_states.get(&component.user.id).and_then(|vs| vs.channel_id)) {
                                                 drop(handler);
                                                 let _ = manager.join(guild_id, user_channel).await;
+                                                voice_health::note_join(guild_id.get());
                                                 let handler_lock = manager.get(guild_id).unwrap();
                                                 let mut handler = handler_lock.lock().await;
                                                 log::info!("Playing audio file: {}", playback_path);
@@ -3469,6 +3535,7 @@ async fn main() {
                                         if let Some(user_channel) = ctx.cache.guild(guild_id)
                                             .and_then(|g| g.voice_states.get(&component.user.id).and_then(|vs| vs.channel_id)) {
                                             if let Ok(handler_lock) = manager.join(guild_id, user_channel).await {
+                                                voice_health::note_join(guild_id.get());
                                                 let mut handler = handler_lock.lock().await;
                                                 log::info!("Playing audio file: {}", playback_path);
                                                 let source = songbird::input::File::new(playback_path.clone());

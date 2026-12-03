@@ -904,6 +904,7 @@ dependencies = [
  "sysinfo",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
  "urlencoding",
  "uuid",
 ]

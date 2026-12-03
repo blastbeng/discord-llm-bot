@@ -282,6 +282,8 @@ pub async fn record_user_speech(
         // Stop capturing and restore the cheaper decode mode.
         let mut handler = handler_lock.lock().await;
         handler.remove_all_global_events();
+        // This also removed the voice diagnostics installed by play_with_volume.
+        crate::voice_health::reset_all_diagnostics();
         let mut cfg = handler.config().clone();
         cfg.decode_mode = songbird::driver::DecodeMode::Decrypt;
         handler.set_config(cfg);

@@ -356,6 +356,15 @@ async fn play_eavesdrop_audio(
         None => return Err(BotError::VoiceConnection("Songbird not initialized".to_string())),
     };
 
+    // Rebuild a stale-but-present session before speaking into it. Eavesdrop
+    // can fire hours after the bot last played, which is exactly when
+    // songbird's voice websocket tends to be dead while still "connected".
+    if let Some(bot_channel) = manager.get(guild_id).and_then(|h| {
+        h.try_lock().ok().and_then(|g| g.current_channel())
+    }).map(|c| ChannelId::new(c.0.get())) {
+        crate::refresh_voice_if_stale(&manager, guild_id, bot_channel).await;
+    }
+
     let handler_lock = match manager.get(guild_id) {
         Some(h) => h,
         None => return Err(BotError::VoiceConnection("Bot not in voice channel".to_string())),

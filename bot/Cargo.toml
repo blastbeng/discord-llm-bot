@@ -33,6 +33,10 @@ uuid = { version = "1.10", features = ["v4"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 # Enhanced error handling and monitoring (New additions)
+# `log-always` routes songbird's `tracing` events (DAVE handshake, voice
+# websocket heartbeats, reconnect/disconnect) into `log`, so env_logger shows
+# them instead of silently discarding every voice diagnostic.
+tracing = { version = "0.1", features = ["log-always"] }
 async-trait = "0.1"
 thiserror = "1.0"           # Error type definitions and implementation
 chrono = "0.4"              # Time operations for timestamps and durations

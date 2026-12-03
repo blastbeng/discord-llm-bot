@@ -58,6 +58,12 @@ RUN apt-get update && \
     procps \
     && rm -rf /var/lib/apt/lists/*
 
+# Prefer IPv4 for outbound hostname resolution. The home IPv6 path is dynamic
+# and has already been seen to kill long-lived connections (the LLM/TTS clients
+# force IPv4 for the same reason); the Discord voice websocket otherwise picks
+# IPv6 and can die silently while the bot still looks connected.
+RUN printf 'precedence ::ffff:0:0/96  100\n' > /etc/gai.conf
+
 WORKDIR /app
 COPY --from=builder /app/target/release/discord-llm-bot .
 
