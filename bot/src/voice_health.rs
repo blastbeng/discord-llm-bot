@@ -12,7 +12,7 @@
 //! playback, and installs songbird event handlers that make connect /
 //! reconnect / disconnect / track failures visible in the normal log.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,9 @@ const MAX_IDLE: Duration = Duration::from_secs(60 * 60);
 struct Health {
     joined_at: HashMap<u64, Instant>,
     last_activity: HashMap<u64, Instant>,
+    /// Guilds whose driver reported a disconnect but whose `Call` may still be
+    /// registered with the manager. They must be rebuilt before use.
+    stale: HashSet<u64>,
     diagnostics: HashMap<u64, bool>,
 }
 
@@ -39,6 +42,7 @@ pub fn note_join(guild_id: u64) {
     let mut h = HEALTH.lock().unwrap();
     h.joined_at.insert(guild_id, now);
     h.last_activity.insert(guild_id, now);
+    h.stale.remove(&guild_id);
     // A new Call object needs its global event handlers installed again.
     h.diagnostics.remove(&guild_id);
 }
@@ -52,6 +56,9 @@ pub fn note_activity(guild_id: u64) {
 /// Whether the current session should be torn down and rebuilt before use.
 pub fn needs_refresh(guild_id: u64) -> bool {
     let h = HEALTH.lock().unwrap();
+    if h.stale.contains(&guild_id) {
+        return true;
+    }
     let Some(joined) = h.joined_at.get(&guild_id).copied() else {
         // Unknown session (joined before this module was active): leave it be.
         return false;
@@ -92,8 +99,8 @@ pub fn install_diagnostics(handler: &mut songbird::Call, guild_id: u64) {
     ] {
         handler.add_global_event(event, CoreDiagnostics);
     }
-    handler.add_global_event(Event::Track(TrackEvent::Error), TrackDiagnostics("failed"));
-    handler.add_global_event(Event::Track(TrackEvent::End), TrackDiagnostics("ended"));
+    handler.add_global_event(Event::Track(TrackEvent::Error), TrackDiagnostics("failed", true));
+    handler.add_global_event(Event::Track(TrackEvent::End), TrackDiagnostics("ended", false));
 }
 
 /// Logs driver connect/reconnect/disconnect events.
@@ -123,8 +130,7 @@ impl EventHandler for CoreDiagnostics {
                 // The Call may still report current_channel(), but there is no
                 // live connection behind it any more: force a rebuild on the
                 // next playback.
-                let mut h = HEALTH.lock().unwrap();
-                h.joined_at.remove(&data.guild_id.0.get());
+                HEALTH.lock().unwrap().stale.insert(data.guild_id.0.get());
             }
             _ => {}
         }
@@ -132,14 +138,18 @@ impl EventHandler for CoreDiagnostics {
     }
 }
 
-/// Logs global track errors / ends.
-struct TrackDiagnostics(&'static str);
+/// Logs global track errors (warn) and ends (debug).
+struct TrackDiagnostics(&'static str, bool);
 
 #[async_trait::async_trait]
 impl EventHandler for TrackDiagnostics {
     async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
         if let EventContext::Track(tracks) = ctx {
-            log::warn!("voice: track {} ({} track(s) affected)", self.0, tracks.len());
+            if self.1 {
+                log::warn!("voice: track {} ({} track(s) affected)", self.0, tracks.len());
+            } else {
+                log::debug!("voice: track {} ({} track(s) affected)", self.0, tracks.len());
+            }
         }
         None
     }
