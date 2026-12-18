@@ -72,6 +72,98 @@ pub fn parse_duration(input: &str) -> Result<u64, ParseDurationError> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleParseError {
+    Invalid,
+    Past,
+    TooFar,
+}
+
+pub const SCHEDULE_MAX_AHEAD_SECS: i64 = 5 * 365 * 24 * 60 * 60;
+
+/// Parse a schedule time into a Unix timestamp. Accepted forms:
+/// - relative compact duration (`30m`, `2h`, `1d`, `1h30m`) from `now`;
+/// - RFC 3339 (`2026-01-02T15:04:00Z` or with offset);
+/// - local date/time `YYYY-MM-DD HH:MM[:SS]` in `offset_minutes` from UTC;
+/// - local time `HH:MM` (next occurrence) in `offset_minutes`.
+pub fn parse_schedule_time(
+    input: &str,
+    now: i64,
+    offset_minutes: i64,
+) -> Result<i64, ScheduleParseError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(ScheduleParseError::Invalid);
+    }
+    if let Ok(secs) = parse_duration(trimmed) {
+        if secs == 0 {
+            return Err(ScheduleParseError::Past);
+        }
+        let target = now.saturating_add(secs as i64);
+        if target.saturating_sub(now) > SCHEDULE_MAX_AHEAD_SECS {
+            return Err(ScheduleParseError::TooFar);
+        }
+        return Ok(target);
+    }
+    let timestamp = if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        dt.timestamp()
+    } else {
+        let offset = chrono::FixedOffset::east_opt((offset_minutes as i32) * 60)
+            .ok_or(ScheduleParseError::Invalid)?;
+        let naive = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M")
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S"))
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M"));
+        if let Ok(naive) = naive {
+            naive
+                .and_local_timezone(offset)
+                .single()
+                .ok_or(ScheduleParseError::Invalid)?
+                .timestamp()
+        } else if let Ok(time) = chrono::NaiveTime::parse_from_str(trimmed, "%H:%M") {
+            let now_local = chrono::DateTime::from_timestamp(now, 0)
+                .ok_or(ScheduleParseError::Invalid)?
+                .with_timezone(&offset)
+                .naive_local();
+            let mut date = now_local.date();
+            let mut candidate = date.and_time(time);
+            if candidate <= now_local {
+                date = date.succ_opt().ok_or(ScheduleParseError::Invalid)?;
+                candidate = date.and_time(time);
+            }
+            candidate
+                .and_local_timezone(offset)
+                .single()
+                .ok_or(ScheduleParseError::Invalid)?
+                .timestamp()
+        } else {
+            return Err(ScheduleParseError::Invalid);
+        }
+    };
+    if timestamp <= now {
+        return Err(ScheduleParseError::Past);
+    }
+    if timestamp.saturating_sub(now) > SCHEDULE_MAX_AHEAD_SECS {
+        return Err(ScheduleParseError::TooFar);
+    }
+    Ok(timestamp)
+}
+
+/// Compute the next run after `previous_run_at` for a supported recurrence
+/// (`daily` or `weekly`), skipping any missed occurrences up to `now`.
+/// Returns `None` for one-shot (`none`) or unknown recurrences.
+pub fn next_recurrence_run(previous_run_at: i64, recurrence: &str, now: i64) -> Option<i64> {
+    let step = match recurrence {
+        "daily" => 24 * 60 * 60,
+        "weekly" => 7 * 24 * 60 * 60,
+        _ => return None,
+    };
+    let mut next = previous_run_at.saturating_add(step);
+    while next <= now {
+        next = next.saturating_add(step);
+    }
+    Some(next)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollValidationError {
     QuestionEmpty,
     QuestionTooLong,
@@ -291,6 +383,42 @@ mod tests {
             parse_duration("999999999999999999999999999d"),
             Err(ParseDurationError::Overflow)
         );
+    }
+
+    #[test]
+    fn parses_schedule_times_and_recurrences() {
+        let now = 1_700_000_000i64;
+        assert_eq!(parse_schedule_time("30m", now, 60), Ok(now + 1800));
+        assert_eq!(
+            parse_schedule_time("0s", now, 60),
+            Err(ScheduleParseError::Past)
+        );
+        assert_eq!(
+            parse_schedule_time("nonsense", now, 60),
+            Err(ScheduleParseError::Invalid)
+        );
+        // RFC3339 is absolute regardless of the configured offset.
+        let rfc = "2026-01-02T15:04:00Z";
+        let expected = chrono::DateTime::parse_from_rfc3339(rfc)
+            .unwrap()
+            .timestamp();
+        assert_eq!(parse_schedule_time(rfc, now, 60), Ok(expected));
+        // Local date/time uses the UTC+60 offset.
+        assert_eq!(
+            parse_schedule_time("2026-01-02 15:04", now, 60),
+            Ok(expected - 3600)
+        );
+        // Past absolute timestamps are rejected.
+        assert_eq!(
+            parse_schedule_time("2020-01-01 00:00", now, 0),
+            Err(ScheduleParseError::Past)
+        );
+        assert_eq!(next_recurrence_run(1000, "daily", 1000), Some(1000 + 86400));
+        assert_eq!(
+            next_recurrence_run(1000, "weekly", 1000 + 20 * 86400),
+            Some(1000 + 21 * 86400)
+        );
+        assert_eq!(next_recurrence_run(1000, "none", 1000), None);
     }
 
     #[test]

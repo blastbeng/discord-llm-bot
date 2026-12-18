@@ -54,6 +54,7 @@ RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ffmpeg \
     praat \
+    yt-dlp \
     ca-certificates \
     procps \
     && rm -rf /var/lib/apt/lists/*

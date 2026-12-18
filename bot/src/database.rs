@@ -240,6 +240,97 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await?;
 
+    // Optional voice delivery for reminders (NULL = text only).
+    let reminder_columns: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, type FROM pragma_table_info('reminders')")
+            .fetch_all(pool)
+            .await?;
+    let has_reminder_column = |column: &str| {
+        reminder_columns
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(column))
+    };
+    if !has_reminder_column("voice") {
+        sqlx::query("ALTER TABLE reminders ADD COLUMN voice TEXT")
+            .execute(pool)
+            .await?;
+    }
+    if !has_reminder_column("effect") {
+        sqlx::query("ALTER TABLE reminders ADD COLUMN effect TEXT")
+            .execute(pool)
+            .await?;
+    }
+
+    // Local soundboard uploads (per guild), favorites and per-user last effect.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS soundboard_uploads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            uploaded_by TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            play_count INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(guild_id, name)
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_soundboard_uploads_guild
+         ON soundboard_uploads(guild_id, name)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS soundboard_favorites (
+            guild_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            sound_key TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, user_id, sound_key)
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS soundboard_last_effect (
+            guild_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            effect TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, user_id)
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // Scheduled channel messages (one-shot, daily or weekly) persisted across
+    // restarts and delivered by the scheduler loop.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS scheduled_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            author_id TEXT NOT NULL,
+            content TEXT NOT NULL,
+            next_run_at INTEGER NOT NULL,
+            recurrence TEXT NOT NULL DEFAULT 'none',
+            timezone_offset_minutes INTEGER NOT NULL DEFAULT 60,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            last_run_at INTEGER
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_scheduled_messages_due
+         ON scheduled_messages(active, next_run_at)",
+    )
+    .execute(pool)
+    .await?;
+
     // Migrate legacy Python bot tables that only had id + sentence columns.
     // SQLite doesn't support ADD COLUMN IF NOT EXISTS, so we check
     // PRAGMA table_info and add columns conditionally.
@@ -1275,6 +1366,8 @@ pub struct ReminderRecord {
     pub text: String,
     pub remind_at: i64,
     pub private: bool,
+    pub voice: Option<String>,
+    pub effect: Option<String>,
 }
 
 /// Inputs needed to persist a new reminder.
@@ -1285,6 +1378,8 @@ pub struct NewReminder<'a> {
     pub text: &'a str,
     pub remind_at: i64,
     pub private: bool,
+    pub voice: Option<&'a str>,
+    pub effect: Option<&'a str>,
     pub created_at: i64,
 }
 
@@ -1295,8 +1390,8 @@ pub async fn create_reminder(
 ) -> Result<i64, sqlx::Error> {
     let result = sqlx::query(
         "INSERT INTO reminders
-         (guild_id, channel_id, user_id, text, remind_at, private, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+         (guild_id, channel_id, user_id, text, remind_at, private, voice, effect, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(reminder.guild_id.to_string())
     .bind(reminder.channel_id.to_string())
@@ -1304,6 +1399,8 @@ pub async fn create_reminder(
     .bind(reminder.text)
     .bind(reminder.remind_at)
     .bind(reminder.private as i64)
+    .bind(reminder.voice)
+    .bind(reminder.effect)
     .bind(reminder.created_at)
     .execute(pool)
     .await?;
@@ -1332,7 +1429,7 @@ pub async fn list_pending_reminders_for_user(
     user_id: u64,
 ) -> Result<Vec<ReminderRecord>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, guild_id, channel_id, user_id, text, remind_at, private
+        "SELECT id, guild_id, channel_id, user_id, text, remind_at, private, voice, effect
          FROM reminders
          WHERE guild_id = ? AND user_id = ? AND delivered = 0
          ORDER BY remind_at, id",
@@ -1365,7 +1462,7 @@ pub async fn list_due_reminders(
     now: i64,
 ) -> Result<Vec<ReminderRecord>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, guild_id, channel_id, user_id, text, remind_at, private
+        "SELECT id, guild_id, channel_id, user_id, text, remind_at, private, voice, effect
          FROM reminders
          WHERE delivered = 0 AND remind_at <= ?
          ORDER BY remind_at, id
@@ -1387,6 +1484,320 @@ pub async fn mark_reminder_delivered(
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// A local soundboard upload stored for a guild.
+#[derive(sqlx::FromRow, Clone, Debug)]
+#[allow(dead_code)]
+pub struct SoundboardUpload {
+    pub id: i64,
+    pub guild_id: String,
+    pub name: String,
+    pub file_path: String,
+    pub uploaded_by: String,
+    pub created_at: i64,
+    pub play_count: i64,
+}
+
+/// Insert or replace a guild-local soundboard upload, returning its id.
+pub async fn upsert_soundboard_upload(
+    pool: &SqlitePool,
+    guild_id: u64,
+    name: &str,
+    file_path: &str,
+    uploaded_by: u64,
+    created_at: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO soundboard_uploads
+            (guild_id, name, file_path, uploaded_by, created_at, play_count)
+         VALUES (?, ?, ?, ?, ?, 0)
+         ON CONFLICT(guild_id, name) DO UPDATE SET
+            file_path = excluded.file_path,
+            uploaded_by = excluded.uploaded_by,
+            created_at = excluded.created_at,
+            play_count = 0",
+    )
+    .bind(guild_id.to_string())
+    .bind(name)
+    .bind(file_path)
+    .bind(uploaded_by.to_string())
+    .bind(created_at)
+    .execute(pool)
+    .await?;
+    let id: i64 =
+        sqlx::query_scalar("SELECT id FROM soundboard_uploads WHERE guild_id = ? AND name = ?")
+            .bind(guild_id.to_string())
+            .bind(name)
+            .fetch_one(pool)
+            .await?;
+    Ok(id)
+}
+
+pub async fn list_soundboard_uploads(
+    pool: &SqlitePool,
+    guild_id: u64,
+) -> Result<Vec<SoundboardUpload>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, guild_id, name, file_path, uploaded_by, created_at, play_count
+         FROM soundboard_uploads
+         WHERE guild_id = ?
+         ORDER BY play_count DESC, name COLLATE NOCASE",
+    )
+    .bind(guild_id.to_string())
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn increment_soundboard_upload_plays(
+    pool: &SqlitePool,
+    upload_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE soundboard_uploads SET play_count = play_count + 1 WHERE id = ?")
+        .bind(upload_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Delete a local upload by name; returns its stored file path when removed.
+pub async fn delete_soundboard_upload(
+    pool: &SqlitePool,
+    guild_id: u64,
+    name: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT file_path FROM soundboard_uploads WHERE guild_id = ? AND name = ?")
+            .bind(guild_id.to_string())
+            .bind(name)
+            .fetch_optional(pool)
+            .await?;
+    if let Some((path,)) = row {
+        sqlx::query("DELETE FROM soundboard_uploads WHERE guild_id = ? AND name = ?")
+            .bind(guild_id.to_string())
+            .bind(name)
+            .execute(pool)
+            .await?;
+        return Ok(Some(path));
+    }
+    Ok(None)
+}
+
+/// Toggle a favorite for a user; returns true when the sound is now a favorite.
+pub async fn toggle_soundboard_favorite(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+    sound_key: &str,
+) -> Result<bool, sqlx::Error> {
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM soundboard_favorites
+         WHERE guild_id = ? AND user_id = ? AND sound_key = ?",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .bind(sound_key)
+    .fetch_optional(pool)
+    .await?;
+    if existing.is_some() {
+        sqlx::query(
+            "DELETE FROM soundboard_favorites
+             WHERE guild_id = ? AND user_id = ? AND sound_key = ?",
+        )
+        .bind(guild_id.to_string())
+        .bind(user_id.to_string())
+        .bind(sound_key)
+        .execute(pool)
+        .await?;
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO soundboard_favorites (guild_id, user_id, sound_key, created_at)
+         VALUES (?, ?, ?, CAST(strftime('%s','now') AS INTEGER))",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .bind(sound_key)
+    .execute(pool)
+    .await?;
+    Ok(true)
+}
+
+pub async fn list_soundboard_favorites(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT sound_key FROM soundboard_favorites
+         WHERE guild_id = ? AND user_id = ?
+         ORDER BY created_at DESC",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn get_soundboard_last_effect(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT effect FROM soundboard_last_effect WHERE guild_id = ? AND user_id = ?",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn set_soundboard_last_effect(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+    effect: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO soundboard_last_effect (guild_id, user_id, effect, updated_at)
+         VALUES (?, ?, ?, CAST(strftime('%s','now') AS INTEGER))
+         ON CONFLICT(guild_id, user_id) DO UPDATE SET
+            effect = excluded.effect,
+            updated_at = excluded.updated_at",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .bind(effect)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A scheduled channel message.
+#[derive(sqlx::FromRow, Clone, Debug)]
+#[allow(dead_code)]
+pub struct ScheduledMessage {
+    pub id: i64,
+    pub guild_id: String,
+    pub channel_id: String,
+    pub author_id: String,
+    pub content: String,
+    pub next_run_at: i64,
+    pub recurrence: String,
+    pub timezone_offset_minutes: i64,
+    pub active: bool,
+}
+
+pub struct NewScheduledMessage<'a> {
+    pub guild_id: u64,
+    pub channel_id: u64,
+    pub author_id: u64,
+    pub content: &'a str,
+    pub next_run_at: i64,
+    pub recurrence: &'a str,
+    pub timezone_offset_minutes: i64,
+    pub created_at: i64,
+}
+
+pub async fn create_scheduled_message(
+    pool: &SqlitePool,
+    message: NewScheduledMessage<'_>,
+) -> Result<i64, sqlx::Error> {
+    let result = sqlx::query(
+        "INSERT INTO scheduled_messages
+            (guild_id, channel_id, author_id, content, next_run_at,
+             recurrence, timezone_offset_minutes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(message.guild_id.to_string())
+    .bind(message.channel_id.to_string())
+    .bind(message.author_id.to_string())
+    .bind(message.content)
+    .bind(message.next_run_at)
+    .bind(message.recurrence)
+    .bind(message.timezone_offset_minutes)
+    .bind(message.created_at)
+    .execute(pool)
+    .await?;
+    Ok(result.last_insert_rowid())
+}
+
+pub async fn list_scheduled_messages_for_guild(
+    pool: &SqlitePool,
+    guild_id: u64,
+) -> Result<Vec<ScheduledMessage>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, guild_id, channel_id, author_id, content, next_run_at,
+                recurrence, timezone_offset_minutes, active
+         FROM scheduled_messages
+         WHERE guild_id = ? AND active = 1
+         ORDER BY next_run_at, id
+         LIMIT 50",
+    )
+    .bind(guild_id.to_string())
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_due_scheduled_messages(
+    pool: &SqlitePool,
+    now: i64,
+) -> Result<Vec<ScheduledMessage>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, guild_id, channel_id, author_id, content, next_run_at,
+                recurrence, timezone_offset_minutes, active
+         FROM scheduled_messages
+         WHERE active = 1 AND next_run_at <= ?
+         ORDER BY next_run_at, id
+         LIMIT 50",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn deactivate_scheduled_message(
+    pool: &SqlitePool,
+    id: i64,
+    last_run_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE scheduled_messages SET active = 0, last_run_at = ? WHERE id = ?")
+        .bind(last_run_at)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn reschedule_scheduled_message(
+    pool: &SqlitePool,
+    id: i64,
+    next_run_at: i64,
+    last_run_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE scheduled_messages SET next_run_at = ?, last_run_at = ? WHERE id = ?")
+        .bind(next_run_at)
+        .bind(last_run_at)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn cancel_scheduled_message(
+    pool: &SqlitePool,
+    guild_id: u64,
+    id: i64,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE scheduled_messages SET active = 0 WHERE id = ? AND guild_id = ? AND active = 1",
+    )
+    .bind(id)
+    .bind(guild_id.to_string())
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Get comprehensive database statistics
@@ -1761,6 +2172,8 @@ mod tests {
                 remind_at: 150,
                 private: false,
                 created_at: 100,
+                voice: None,
+                effect: None,
             },
         )
         .await
@@ -1775,6 +2188,8 @@ mod tests {
                 remind_at: 250,
                 private: true,
                 created_at: 100,
+                voice: None,
+                effect: None,
             },
         )
         .await
@@ -1789,6 +2204,8 @@ mod tests {
                 remind_at: 150,
                 private: false,
                 created_at: 100,
+                voice: None,
+                effect: None,
             },
         )
         .await

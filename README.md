@@ -157,9 +157,12 @@ Repository secrets needed by the workflow: `DOCKERHUB_USERNAME` and
 | `/ask <question> [voice] [effect] [text_only] [web_search]` | Ask the LLM; speak the answer unless `text_only` is true. Conversation history is persisted per guild, and `web_search` can be toggled per request |
 | `/translate <text> <lang> [voice] [effect] [text_only]` | Translate via LLM, then speak (or reply in text with `text_only`) |
 | `/joke [voice] [effect]` | Fetch a random joke and speak it |
-| `/soundboard <search> [effect]` | Search MyInstants and play a chosen sound |
+| `/soundboard <search> [effect]` | Search MyInstants and guild uploads, play a sound; favorites shown first and last effect remembered |
+| `/soundupload <file> [name]`, `/soundpreview <search> [effect]`, `/soundcleanup [hours]` | Upload a local sound (validated size/format), preview an effect as an attachment, and clean old cached soundboard files (admin) |
 | `/audio <file>` | Play an uploaded audio file |
-| `/play <url>`, `/playnext <url>` | Play or queue a direct audio-file URL |
+| `/play <url>`, `/playnext <url>` | Play or queue a direct audio file, HTTP radio stream, HLS playlist, or (with `YTDLP_ENABLED=true`) yt-dlp link / text search |
+| `/musicsearch <query> [spotify]` | Search YouTube via yt-dlp, or Spotify metadata when configured |
+| `/playlist <urls>` | Queue a YouTube/Spotify playlist or comma/newline-separated URLs |
 | `/queue`, `/skip`, `/pause`, `/resume`, `/nowplaying` | Show and control playback |
 | `/loop <off\|track\|queue>` | Set the queue loop mode |
 | `/queue-remove <position>`, `/queue-clear`, `/queue-shuffle` | Manage the upcoming queue |
@@ -175,7 +178,8 @@ Repository secrets needed by the workflow: `DOCKERHUB_USERNAME` and
 | `/eavesdrop`, `/eavesdrop-exclude [channel] [exclude]`, `/tempvoice <action>` | Per-guild eavesdrop and temporary-room controls |
 | `/createvoice`, `/myvoices`, `/deletevoice` | Voice cloning (see below) |
 | `/poll <question> <options> [duration_minutes]` | Create a persistent button poll (2-10 options separated by `\|`, `;` or newlines); results update on vote and at expiry |
-| `/remind <when> <text> [private]`, `/reminders`, `/remind-cancel <id>` | Persistent reminders (`30s`, `10m`, `2h`, `1d`, `1h30m`) delivered in the channel or by DM |
+| `/remind <when> <text> [private] [voice] [effect]`, `/reminders`, `/remind-cancel <id>` | Persistent reminders (`30s`, `10m`, `2h`, `1d`, `1h30m`) delivered as text or optionally spoken in the user's voice channel |
+| `/schedule <when> <message> [recurrence] [channel]`, `/schedules`, `/schedule-cancel <id>` | Persistent channel messages scheduled once, daily or weekly (admin only, guild timezone offset) |
 | `/define <term>` | Dictionary lookup via dictionaryapi.dev (cached) with LLM fallback |
 | `/uptime` | Show bot uptime |
 | `/reset-chat` | Clear the persisted LLM conversation history |
@@ -183,8 +187,8 @@ Repository secrets needed by the workflow: `DOCKERHUB_USERNAME` and
 | `/restart`, `/rename`, `/avatar` | Admin only, home guild only |
 | `/clone @user <name>` | Owner-only command (server owner or `ADMIN_ID`; hidden from non-admins in Discord): record a user live and clone their voice |
 
-Right-click a user → Apps also exposes `Rinomina utente`, `Sposta utente` and
-`Disconnetti utente`. Right-click a message → Apps → `Traduci messaggio`
+Right-click a user → Apps also exposes `Rename user`, `Move user` and
+`Disconnect user`. Right-click a message → Apps → `Translate message`
 translates the message as text (no voice required) to `TRANSLATE_REPLY_TARGET`.
 
 Every audio command accepts `effect=none|chipmunk|demon|woman|random` and an
@@ -312,6 +316,9 @@ variable; the highlights:
 | `VOICE_EAVESDROP_*` | eavesdrop switch and interval |
 | `TEMP_VOICE_CREATE_CHANNEL_ID`, `TEMP_VOICE_MAX_ACTIVE`, `TEMP_VOICE_COOLDOWN_SECS` | temporary voice rooms and anti-spam limits |
 | `FISH_AUDIO_*`, `VOICECLONE_SHARED_OWNER` | voice cloning |
+| `YTDLP_ENABLED`, `YTDLP_PATH`, `MUSIC_PLAYLIST_MAX`, `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` | radio/HLS, YouTube/Spotify search and playlists |
+| `SOUNDBOARD_UPLOAD_MAX_MB`, `SOUNDBOARD_UPLOAD_DIR` | soundboard local uploads |
+| `SCHEDULER_UTC_OFFSET_MINUTES`, `SCHEDULE_MAX_PER_GUILD` | scheduled messages timezone and per-guild limit |
 
 Nothing in the repository contains credentials: `.env`, `.env.telegram`,
 `config/` and `audios/` are git-ignored, and the workflow reads Docker Hub
