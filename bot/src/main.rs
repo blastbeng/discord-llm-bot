@@ -5431,14 +5431,13 @@ async fn main() {
                                     let _ = component.create_response(ctx, serenity::CreateInteractionResponse::Defer(
                                         serenity::CreateInteractionResponseMessage::new().ephemeral(true)
                                     )).await;
-                                    // Check if user is in a voice channel
-                                    let user_in_voice = ctx.cache.guild(guild_id)
+                                    // Check if user is in a voice channel and remember it for a possible rejoin.
+                                    let Some(user_channel) = ctx.cache.guild(guild_id)
                                         .and_then(|g| g.voice_states.get(&component.user.id).and_then(|vs| vs.channel_id))
-                                        .is_some();
-                                    if !user_in_voice {
+                                    else {
                                         component.edit_response(ctx, serenity::EditInteractionResponse::new().content(&data.lang.must_be_in_voice)).await?;
                                         return Ok(());
-                                    }
+                                    };
                                     // Resolve the file path: if the original file doesn't exist,
                                     // try to find a permanent copy in audios/ (handles the case
                                     // where SAVE_MP3_ON_DISK was toggled after the file was
@@ -5481,49 +5480,69 @@ async fn main() {
                                     }).map(|c| serenity::ChannelId::new(c.0.get())) {
                                         refresh_voice_if_stale(&manager, guild_id, bot_channel).await;
                                     }
-                                    if let Some(handler_lock) = manager.get(guild_id) {
-                                        let mut handler = handler_lock.lock().await;
-                                        // Check if bot is still connected
-                                        if handler.current_channel().is_none() {
-                                            // Bot disconnected, try to rejoin user's channel
-                                            if let Some(user_channel) = ctx.cache.guild(guild_id)
-                                                .and_then(|g| g.voice_states.get(&component.user.id).and_then(|vs| vs.channel_id)) {
+                                    // Ensure we have a live handler in the user's channel.
+                                    let handler_lock = match manager.get(guild_id) {
+                                        Some(existing) => {
+                                            let handler = existing.lock().await;
+                                            if handler.current_channel().is_some() {
                                                 drop(handler);
-                                                let _ = manager.join(guild_id, user_channel).await;
-                                                voice_health::note_join(guild_id.get());
-                                                let handler_lock = manager.get(guild_id).unwrap();
-                                                let mut handler = handler_lock.lock().await;
-                                                log::info!("Playing audio file: {}", playback_path);
-                                                let source = songbird::input::File::new(playback_path.clone());
-                                                let track = play_with_volume(&ctx, &mut handler, source.into(), &data.volume, guild_id).await;
-                                                attach_temp_cleanup(&track, &playback_path);
-                                                register_track_meta(&track, playback_title(&playback_path), "Replay");
-                                                log::info!("Audio playback started in guild {}", guild_id);
-                                            }
-                                        } else {
-                                            log::info!("Playing audio file: {}", playback_path);
-                                            let source = songbird::input::File::new(playback_path.clone());
-                                            let track = play_with_volume(&ctx, &mut handler, source.into(), &data.volume, guild_id).await;
-                                            attach_temp_cleanup(&track, &playback_path);
-                                            register_track_meta(&track, playback_title(&playback_path), "Replay");
-                                            log::info!("Audio playback started in guild {}", guild_id);
-                                        }
-                                    } else {
-                                        // Bot not in manager, try to join and play
-                                        if let Some(user_channel) = ctx.cache.guild(guild_id)
-                                            .and_then(|g| g.voice_states.get(&component.user.id).and_then(|vs| vs.channel_id)) {
-                                            if let Ok(handler_lock) = manager.join(guild_id, user_channel).await {
-                                                voice_health::note_join(guild_id.get());
-                                                let mut handler = handler_lock.lock().await;
-                                                log::info!("Playing audio file: {}", playback_path);
-                                                let source = songbird::input::File::new(playback_path.clone());
-                                                let track = play_with_volume(&ctx, &mut handler, source.into(), &data.volume, guild_id).await;
-                                                attach_temp_cleanup(&track, &playback_path);
-                                                register_track_meta(&track, playback_title(&playback_path), "Replay");
-                                                log::info!("Audio playback started in guild {}", guild_id);
+                                                existing
+                                            } else {
+                                                // Bot disconnected: rebuild the connection.
+                                                drop(handler);
+                                                match manager.join(guild_id, user_channel).await {
+                                                    Ok(joined) => {
+                                                        voice_health::note_join(guild_id.get());
+                                                        joined
+                                                    }
+                                                    Err(e) => {
+                                                        log::error!(
+                                                            "Play button: failed to join channel {} in guild {}: {:?}",
+                                                            user_channel, guild_id, e
+                                                        );
+                                                        component.edit_response(
+                                                            ctx,
+                                                            serenity::EditInteractionResponse::new().content(&data.lang.bot_not_ready),
+                                                        ).await?;
+                                                        return Ok(());
+                                                    }
+                                                }
                                             }
                                         }
+                                        None => match manager.join(guild_id, user_channel).await {
+                                            Ok(joined) => {
+                                                voice_health::note_join(guild_id.get());
+                                                joined
+                                            }
+                                            Err(e) => {
+                                                log::error!(
+                                                    "Play button: failed to join channel {} in guild {}: {:?}",
+                                                    user_channel, guild_id, e
+                                                );
+                                                component.edit_response(
+                                                    ctx,
+                                                    serenity::EditInteractionResponse::new().content(&data.lang.bot_not_ready),
+                                                ).await?;
+                                                return Ok(());
+                                            }
+                                        },
+                                    };
+                                    if !wait_for_voice_connection(&handler_lock).await {
+                                        log::warn!("Play button: voice connection not established in guild {}", guild_id);
+                                        component.edit_response(
+                                            ctx,
+                                            serenity::EditInteractionResponse::new().content(&data.lang.bot_not_ready),
+                                        ).await?;
+                                        return Ok(());
                                     }
+                                    let mut handler = handler_lock.lock().await;
+                                    log::info!("Playing audio file: {}", playback_path);
+                                    let source = songbird::input::File::new(playback_path.clone());
+                                    let track = play_with_volume(&ctx, &mut handler, source.into(), &data.volume, guild_id).await;
+                                    attach_temp_cleanup(&track, &playback_path);
+                                    register_track_meta(&track, playback_title(&playback_path), "Replay");
+                                    log::info!("Audio playback started in guild {}", guild_id);
+                                    drop(handler);
                                 }
                             // Use let _ to ignore edit_response errors — the interaction
                             // token may have expired if the user clicked after a long delay,
