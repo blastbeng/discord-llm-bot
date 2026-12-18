@@ -122,6 +122,58 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // Persistent polls and per-user votes (/poll).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS polls (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            author_id TEXT NOT NULL,
+            question TEXT NOT NULL,
+            options_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            ended INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_polls_expiry ON polls(ended, expires_at)")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS poll_votes (
+            poll_id INTEGER NOT NULL,
+            user_id TEXT NOT NULL,
+            option_index INTEGER NOT NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (poll_id, user_id)
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // Persistent reminders (/remind) delivered by a background scheduler.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            text TEXT NOT NULL,
+            remind_at INTEGER NOT NULL,
+            private INTEGER NOT NULL DEFAULT 0,
+            delivered INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(delivered, remind_at)")
+        .execute(pool)
+        .await?;
+
     // Migrate legacy Python bot tables that only had id + sentence columns.
     // SQLite doesn't support ADD COLUMN IF NOT EXISTS, so we check
     // PRAGMA table_info and add columns conditionally.
@@ -863,6 +915,252 @@ pub async fn load_temp_voice_channels(
         .collect())
 }
 
+/// A persisted poll row.
+#[derive(sqlx::FromRow, Clone, Debug)]
+pub struct PollRecord {
+    pub id: i64,
+    pub guild_id: String,
+    pub channel_id: String,
+    pub message_id: String,
+    pub question: String,
+    pub options_json: String,
+    pub expires_at: i64,
+    pub ended: bool,
+}
+
+/// Inputs needed to persist a new poll.
+pub struct NewPoll<'a> {
+    pub guild_id: u64,
+    pub channel_id: u64,
+    pub message_id: u64,
+    pub author_id: u64,
+    pub question: &'a str,
+    pub options: &'a [String],
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// Insert a new poll and return its generated id.
+pub async fn create_poll(pool: &SqlitePool, poll: NewPoll<'_>) -> Result<i64, sqlx::Error> {
+    let options_json = serde_json::to_string(poll.options)
+        .map_err(|e| sqlx::Error::Protocol(format!("poll options serialization failed: {e}")))?;
+    let result = sqlx::query(
+        "INSERT INTO polls
+         (guild_id, channel_id, message_id, author_id, question, options_json, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(poll.guild_id.to_string())
+    .bind(poll.channel_id.to_string())
+    .bind(poll.message_id.to_string())
+    .bind(poll.author_id.to_string())
+    .bind(poll.question)
+    .bind(options_json)
+    .bind(poll.created_at)
+    .bind(poll.expires_at)
+    .execute(pool)
+    .await?;
+    Ok(result.last_insert_rowid())
+}
+
+pub async fn get_poll(pool: &SqlitePool, poll_id: i64) -> Result<Option<PollRecord>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, guild_id, channel_id, message_id, question, options_json,
+                expires_at, ended
+         FROM polls WHERE id = ?",
+    )
+    .bind(poll_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Record or change a user's vote on a poll. Returns true when a vote was
+/// stored (either new or changed).
+pub async fn cast_poll_vote(
+    pool: &SqlitePool,
+    poll_id: i64,
+    user_id: u64,
+    option_index: i64,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "INSERT INTO poll_votes (poll_id, user_id, option_index)
+         VALUES (?, ?, ?)
+         ON CONFLICT(poll_id, user_id) DO UPDATE SET
+            option_index = excluded.option_index,
+            updated_at = CURRENT_TIMESTAMP
+         WHERE poll_votes.option_index != excluded.option_index",
+    )
+    .bind(poll_id)
+    .bind(user_id.to_string())
+    .bind(option_index)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Vote counts per option index for a poll, sorted by option index.
+pub async fn poll_vote_counts(
+    pool: &SqlitePool,
+    poll_id: i64,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT option_index, COUNT(*) FROM poll_votes
+         WHERE poll_id = ? GROUP BY option_index ORDER BY option_index",
+    )
+    .bind(poll_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn end_poll(pool: &SqlitePool, poll_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE polls SET ended = 1 WHERE id = ?")
+        .bind(poll_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Open polls whose deadline has passed.
+pub async fn list_expired_open_polls(
+    pool: &SqlitePool,
+    now: i64,
+) -> Result<Vec<PollRecord>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, guild_id, channel_id, message_id, question, options_json,
+                expires_at, ended
+         FROM polls
+         WHERE ended = 0 AND expires_at <= ?
+         ORDER BY expires_at
+         LIMIT 50",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await
+}
+
+/// A persisted reminder row.
+#[derive(sqlx::FromRow, Clone, Debug)]
+pub struct ReminderRecord {
+    pub id: i64,
+    pub guild_id: String,
+    pub channel_id: String,
+    pub user_id: String,
+    pub text: String,
+    pub remind_at: i64,
+    pub private: bool,
+}
+
+/// Inputs needed to persist a new reminder.
+pub struct NewReminder<'a> {
+    pub guild_id: u64,
+    pub channel_id: u64,
+    pub user_id: u64,
+    pub text: &'a str,
+    pub remind_at: i64,
+    pub private: bool,
+    pub created_at: i64,
+}
+
+/// Insert a reminder and return its generated id.
+pub async fn create_reminder(
+    pool: &SqlitePool,
+    reminder: NewReminder<'_>,
+) -> Result<i64, sqlx::Error> {
+    let result = sqlx::query(
+        "INSERT INTO reminders
+         (guild_id, channel_id, user_id, text, remind_at, private, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(reminder.guild_id.to_string())
+    .bind(reminder.channel_id.to_string())
+    .bind(reminder.user_id.to_string())
+    .bind(reminder.text)
+    .bind(reminder.remind_at)
+    .bind(reminder.private as i64)
+    .bind(reminder.created_at)
+    .execute(pool)
+    .await?;
+    Ok(result.last_insert_rowid())
+}
+
+/// Count pending (not yet delivered) reminders for a user in a guild.
+pub async fn count_pending_reminders(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reminders
+         WHERE guild_id = ? AND user_id = ? AND delivered = 0",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn list_pending_reminders_for_user(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+) -> Result<Vec<ReminderRecord>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, guild_id, channel_id, user_id, text, remind_at, private
+         FROM reminders
+         WHERE guild_id = ? AND user_id = ? AND delivered = 0
+         ORDER BY remind_at, id",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .fetch_all(pool)
+    .await
+}
+
+/// Delete a pending reminder owned by `user_id`. Returns true when a row was
+/// removed.
+pub async fn cancel_reminder(
+    pool: &SqlitePool,
+    reminder_id: i64,
+    user_id: u64,
+) -> Result<bool, sqlx::Error> {
+    let result =
+        sqlx::query("DELETE FROM reminders WHERE id = ? AND user_id = ? AND delivered = 0")
+            .bind(reminder_id)
+            .bind(user_id.to_string())
+            .execute(pool)
+            .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Reminders that are due for delivery.
+pub async fn list_due_reminders(
+    pool: &SqlitePool,
+    now: i64,
+) -> Result<Vec<ReminderRecord>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, guild_id, channel_id, user_id, text, remind_at, private
+         FROM reminders
+         WHERE delivered = 0 AND remind_at <= ?
+         ORDER BY remind_at, id
+         LIMIT 50",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await
+}
+
+/// Mark a reminder as delivered (keeps the row for auditing, hidden from
+/// pending lists).
+pub async fn mark_reminder_delivered(
+    pool: &SqlitePool,
+    reminder_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE reminders SET delivered = 1 WHERE id = ?")
+        .bind(reminder_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Get comprehensive database statistics
 pub async fn get_db_statistics(pool: &SqlitePool) -> Result<String, sqlx::Error> {
     // Fetch various metrics from the database
@@ -1097,5 +1395,130 @@ mod tests {
             load_temp_voice_channels(&pool).await.unwrap(),
             vec![(501, 1, 43)]
         );
+    }
+
+    #[tokio::test]
+    async fn polls_persist_votes_and_expiry() {
+        let pool = test_pool().await;
+        let options = vec!["Rust".to_string(), "Python".to_string()];
+        let id = create_poll(
+            &pool,
+            NewPoll {
+                guild_id: 1,
+                channel_id: 222,
+                message_id: 333,
+                author_id: 42,
+                question: "Best language?",
+                options: &options,
+                created_at: 100,
+                expires_at: 200,
+            },
+        )
+        .await
+        .unwrap();
+        let poll = get_poll(&pool, id).await.unwrap().unwrap();
+        assert_eq!(poll.question, "Best language?");
+        assert_eq!(poll.options_json, "[\"Rust\",\"Python\"]");
+        assert!(!poll.ended);
+
+        // Voting twice changes the existing vote instead of adding a second.
+        assert!(cast_poll_vote(&pool, id, 7, 0).await.unwrap());
+        assert!(!cast_poll_vote(&pool, id, 7, 0).await.unwrap());
+        assert!(cast_poll_vote(&pool, id, 8, 1).await.unwrap());
+        assert_eq!(
+            poll_vote_counts(&pool, id).await.unwrap(),
+            vec![(0, 1), (1, 1)]
+        );
+        assert!(cast_poll_vote(&pool, id, 7, 1).await.unwrap());
+        assert_eq!(poll_vote_counts(&pool, id).await.unwrap(), vec![(1, 2)]);
+
+        // Expired open polls are returned, ended ones are not.
+        assert!(list_expired_open_polls(&pool, 150)
+            .await
+            .unwrap()
+            .is_empty());
+        let expired = list_expired_open_polls(&pool, 250).await.unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, id);
+        end_poll(&pool, id).await.unwrap();
+        assert!(get_poll(&pool, id).await.unwrap().unwrap().ended);
+        assert!(list_expired_open_polls(&pool, 250)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn reminders_persist_cancel_and_deliver() {
+        let pool = test_pool().await;
+        let first = create_reminder(
+            &pool,
+            NewReminder {
+                guild_id: 1,
+                channel_id: 222,
+                user_id: 42,
+                text: "drink water",
+                remind_at: 150,
+                private: false,
+                created_at: 100,
+            },
+        )
+        .await
+        .unwrap();
+        let second = create_reminder(
+            &pool,
+            NewReminder {
+                guild_id: 1,
+                channel_id: 222,
+                user_id: 42,
+                text: "private note",
+                remind_at: 250,
+                private: true,
+                created_at: 100,
+            },
+        )
+        .await
+        .unwrap();
+        let other_user = create_reminder(
+            &pool,
+            NewReminder {
+                guild_id: 1,
+                channel_id: 222,
+                user_id: 43,
+                text: "other",
+                remind_at: 150,
+                private: false,
+                created_at: 100,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_pending_reminders(&pool, 1, 42).await.unwrap(), 2);
+        assert_eq!(count_pending_reminders(&pool, 2, 42).await.unwrap(), 0);
+
+        let pending = list_pending_reminders_for_user(&pool, 1, 42).await.unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].id, first);
+        assert!(!pending[0].private);
+        assert!(pending[1].private);
+
+        // Due lookup only returns reminders at/before `now` and respects order.
+        let due = list_due_reminders(&pool, 200).await.unwrap();
+        assert_eq!(due.len(), 2);
+        assert!(due.iter().any(|r| r.id == first && r.user_id == "42"));
+        assert!(due.iter().any(|r| r.id == other_user && r.user_id == "43"));
+
+        // A user cannot cancel someone else's reminder.
+        assert!(!cancel_reminder(&pool, other_user, 42).await.unwrap());
+        assert!(cancel_reminder(&pool, second, 42).await.unwrap());
+        assert!(!cancel_reminder(&pool, second, 42).await.unwrap());
+
+        mark_reminder_delivered(&pool, first).await.unwrap();
+        assert!(list_due_reminders(&pool, 200)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.id != first));
+        assert_eq!(count_pending_reminders(&pool, 1, 42).await.unwrap(), 0);
     }
 }

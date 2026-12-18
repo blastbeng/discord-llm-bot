@@ -10,6 +10,7 @@ mod llm_chain;
 mod metrics;
 mod soundboard;
 mod tts;
+mod utility;
 
 mod voice_capture;
 mod voice_eavesdrop;
@@ -34,6 +35,19 @@ static BOOT_TIME: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock:
 /// background so command handlers read the last value instantly instead of
 /// blocking ~200ms on CPU sampling. Stored as `(cpu_percent, ram_percent)`.
 static SYSTEM_STATS: std::sync::Mutex<Option<(f32, f32)>> = std::sync::Mutex::new(None);
+
+/// Bounded TTL cache for `/define` dictionary API responses.
+static DEFINITION_CACHE: std::sync::OnceLock<utility::DefinitionCache> = std::sync::OnceLock::new();
+
+fn definition_cache() -> &'static utility::DefinitionCache {
+    DEFINITION_CACHE
+        .get_or_init(|| utility::DefinitionCache::new(std::time::Duration::from_secs(3_600), 200))
+}
+
+const REMINDER_MIN_SECS: u64 = 5;
+const REMINDER_MAX_SECS: u64 = 30 * 24 * 60 * 60;
+const REMINDER_MAX_PENDING_PER_USER: i64 = 10;
+const POLL_MAX_DURATION_MINUTES: u32 = 7 * 24 * 60;
 
 /// Last voice channel the bot was in before a manual /movebot, per guild.
 static PREVIOUS_BOT_CHANNEL: std::sync::LazyLock<
@@ -2473,6 +2487,9 @@ async fn translate(
     #[description = "Effetto audio (default: none)"]
     #[autocomplete = "effect_autocomplete"]
     effect: Option<String>,
+    #[description = "Rispondi solo in testo, senza TTS/voce (default: false)"] text_only: Option<
+        bool,
+    >,
 ) -> Result<(), Error> {
     log::info!(
         "[GUILDID : {}] translate command invoked by user {} with text: {:?}, target_lang: {}",
@@ -2534,28 +2551,44 @@ async fn translate(
         reply_error(ctx, e.to_string()).await;
         return Ok(());
     }
-    let Some(channel_id) = ctx.guild().and_then(|guild| {
-        guild
-            .voice_states
-            .get(&ctx.author().id)
-            .and_then(|vs| vs.channel_id)
-    }) else {
-        reply_error(ctx, ctx.data().lang.must_be_in_voice.clone()).await;
-        return Ok(());
+    let text_only = text_only.unwrap_or(false);
+    let channel_id = if text_only {
+        None
+    } else {
+        let Some(channel_id) = ctx.guild().and_then(|guild| {
+            guild
+                .voice_states
+                .get(&ctx.author().id)
+                .and_then(|vs| vs.channel_id)
+        }) else {
+            reply_error(ctx, ctx.data().lang.must_be_in_voice.clone()).await;
+            return Ok(());
+        };
+        Some(channel_id)
     };
     ctx.defer_ephemeral().await?;
-    if !connect_for_playback(ctx, channel_id).await? {
-        return Ok(());
+    if let Some(channel_id) = channel_id {
+        if !connect_for_playback(ctx, channel_id).await? {
+            return Ok(());
+        }
     }
 
     let queue_msg = get_queue_message(&ctx.data().lang).await;
-    let initial_msg = ctx
-        .data()
-        .lang
-        .translating
-        .replacen("{}", &text, 1)
-        .replacen("{}", &target_lang, 1)
-        .replacen("{}", &queue_msg, 1);
+    let initial_msg = if text_only {
+        ctx.data()
+            .lang
+            .translating
+            .replacen("{}", &text, 1)
+            .replacen("{}", &target_lang, 1)
+            .replacen("{}", "", 1)
+    } else {
+        ctx.data()
+            .lang
+            .translating
+            .replacen("{}", &text, 1)
+            .replacen("{}", &target_lang, 1)
+            .replacen("{}", &queue_msg, 1)
+    };
     let reply = ctx
         .send(
             poise::CreateReply::default()
@@ -2586,6 +2619,17 @@ async fn translate(
     // Save the translated text as a sentence in the database
     if let Err(e) = database::insert_sentence(&ctx.data().db_pool, &translated).await {
         log::error!("Failed to insert translated text into database: {}", e);
+    }
+
+    if text_only {
+        let content = ctx
+            .data()
+            .lang
+            .translate_result
+            .replacen("{}", &target_lang, 1)
+            .replacen("{}", &translated, 1);
+        reply_edit(ctx, &reply, content).await;
+        return Ok(());
     }
 
     // Generate TTS for the translated text
@@ -6947,6 +6991,12 @@ fn component_action_details(
             format!("Pagina {}", page),
         );
     }
+    if let Some((_, option_index)) = parse_poll_custom_id(id) {
+        return (
+            "Sondaggio: voto".to_string(),
+            format!("Opzione {}", option_index + 1),
+        );
+    }
     if let Some(sb) = id.strip_prefix("sb:") {
         let parts: Vec<&str> = sb.split(':').collect();
         let action = match parts.first().copied().unwrap_or("") {
@@ -8774,6 +8824,701 @@ async fn reset_chat(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+// ============================================================================
+// Utility commands: /poll, /remind, /define, /uptime, translate message
+// ============================================================================
+
+fn parse_poll_custom_id(custom_id: &str) -> Option<(i64, usize)> {
+    let rest = custom_id.strip_prefix("poll:")?;
+    let mut parts = rest.split(':');
+    let poll_id = parts.next()?.parse::<i64>().ok()?;
+    let option_index = parts.next()?.parse::<usize>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((poll_id, option_index))
+}
+
+/// Build the public poll embed and its vote buttons. Buttons are omitted once
+/// the poll has ended or passed its deadline.
+fn build_poll_view(
+    poll: &database::PollRecord,
+    vote_counts: &[(i64, i64)],
+    lang: &lang::Lang,
+    now: i64,
+) -> (serenity::CreateEmbed, Vec<serenity::CreateActionRow>) {
+    let options: Vec<String> = serde_json::from_str(&poll.options_json).unwrap_or_default();
+    let counts: std::collections::HashMap<i64, i64> = vote_counts.iter().copied().collect();
+    let total: i64 = vote_counts.iter().map(|(_, count)| *count).sum();
+    let ended = poll.ended || now >= poll.expires_at;
+
+    let mut lines = String::new();
+    for (index, option) in options.iter().enumerate() {
+        let count = counts.get(&(index as i64)).copied().unwrap_or(0);
+        let percentage = if total > 0 {
+            (count as f64) * 100.0 / (total as f64)
+        } else {
+            0.0
+        };
+        lines.push_str(&format!(
+            "{}. {} — {} ({:.0}%)\n",
+            index + 1,
+            option,
+            count,
+            percentage
+        ));
+    }
+
+    let footer = if ended {
+        lang.poll_footer_ended.clone()
+    } else {
+        lang.poll_footer_open.replacen(
+            "{}",
+            &format_human_duration((poll.expires_at - now).max(0) as u64),
+            1,
+        )
+    };
+    let embed = serenity::CreateEmbed::new()
+        .title(format!("📊 {}", clip_label(&poll.question, 200)))
+        .description(format!("{}\n\n{}", lang.poll_description, lines))
+        .colour(0x5865F2)
+        .footer(serenity::CreateEmbedFooter::new(footer));
+
+    let mut components = Vec::new();
+    if !ended {
+        let mut row = Vec::new();
+        for (index, option) in options.iter().enumerate() {
+            if row.len() == 5 {
+                components.push(serenity::CreateActionRow::Buttons(row));
+                row = Vec::new();
+            }
+            row.push(
+                serenity::CreateButton::new(format!("poll:{}:{}", poll.id, index))
+                    .label(format!("{}. {}", index + 1, clip_label(option, 70)))
+                    .style(serenity::ButtonStyle::Primary),
+            );
+        }
+        if !row.is_empty() {
+            components.push(serenity::CreateActionRow::Buttons(row));
+        }
+    }
+    (embed, components)
+}
+
+/// Create a button-based poll persisted in SQLite.
+#[poise::command(slash_command, user_cooldown = 10)]
+async fn poll(
+    ctx: Context<'_>,
+    #[description = "Domanda del sondaggio"] question: String,
+    #[description = "Opzioni separate da |, ; o a capo (2-10)"] options: String,
+    #[description = "Durata in minuti (default 60, max 10080)"] duration_minutes: Option<u32>,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+    let parsed_options = match utility::validate_poll(&question, &options) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let message = match err {
+                utility::PollValidationError::QuestionEmpty => &lang.poll_question_empty,
+                utility::PollValidationError::QuestionTooLong => &lang.poll_question_too_long,
+                utility::PollValidationError::TooFewOptions => &lang.poll_too_few_options,
+                utility::PollValidationError::TooManyOptions => &lang.poll_too_many_options,
+                utility::PollValidationError::OptionTooLong => &lang.poll_option_too_long,
+            };
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(message)
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let duration = duration_minutes
+        .unwrap_or(60)
+        .clamp(1, POLL_MAX_DURATION_MINUTES);
+    let now = now_unix();
+    let expires_at = now.saturating_add(i64::from(duration) * 60);
+
+    // Send the placeholder first so the message id is known when the poll row
+    // is inserted; the same handle is then edited into the final embed.
+    let placeholder = serenity::CreateEmbed::new()
+        .title(format!("📊 {}", clip_label(question.trim(), 200)))
+        .colour(0x5865F2);
+    let reply = ctx
+        .send(poise::CreateReply::default().embed(placeholder))
+        .await?;
+    let message = match reply.message().await {
+        Ok(message) => message.clone(),
+        Err(e) => {
+            log::error!("poll: could not fetch message after send: {}", e);
+            reply_edit(
+                ctx,
+                &reply,
+                lang.poll_error.replacen("{}", &e.to_string(), 1),
+            )
+            .await;
+            return Ok(());
+        }
+    };
+    let poll_id = match database::create_poll(
+        &ctx.data().db_pool,
+        database::NewPoll {
+            guild_id: guild_id.get(),
+            channel_id: message.channel_id.get(),
+            message_id: message.id.get(),
+            author_id: ctx.author().id.get(),
+            question: question.trim(),
+            options: &parsed_options,
+            created_at: now,
+            expires_at,
+        },
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(e) => {
+            log::error!("poll: failed to persist poll: {}", e);
+            reply_edit(
+                ctx,
+                &reply,
+                lang.poll_error.replacen("{}", &e.to_string(), 1),
+            )
+            .await;
+            return Ok(());
+        }
+    };
+    let Some(poll_record) = database::get_poll(&ctx.data().db_pool, poll_id)
+        .await
+        .unwrap_or(None)
+    else {
+        reply_edit(ctx, &reply, lang.poll_error.replacen("{}", "not found", 1)).await;
+        return Ok(());
+    };
+    let (embed, components) = build_poll_view(&poll_record, &[], lang, now);
+    let _ = reply
+        .edit(
+            ctx,
+            poise::CreateReply::default()
+                .embed(embed)
+                .components(components),
+        )
+        .await;
+    Ok(())
+}
+
+/// Set a persistent reminder delivered in this channel (or via DM).
+#[poise::command(slash_command, user_cooldown = 3)]
+async fn remind(
+    ctx: Context<'_>,
+    #[description = "Quando (es. 30s, 10m, 2h, 1d oppure 1h30m)"] when: String,
+    #[description = "Testo del promemoria"] text: String,
+    #[description = "Invia il promemoria in privato (DM)"] private: Option<bool>,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+    let secs = match utility::parse_duration(&when) {
+        Ok(secs) if (REMINDER_MIN_SECS..=REMINDER_MAX_SECS).contains(&secs) => secs,
+        _ => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(&lang.remind_invalid_duration)
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let reminder_text = text.trim();
+    if reminder_text.is_empty() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.remind_too_long)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if reminder_text.chars().count() > 300 {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.remind_too_long)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let pending = database::count_pending_reminders(
+        &ctx.data().db_pool,
+        guild_id.get(),
+        ctx.author().id.get(),
+    )
+    .await
+    .unwrap_or(0);
+    if pending >= REMINDER_MAX_PENDING_PER_USER {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.remind_too_many)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let now = now_unix();
+    let remind_at = now.saturating_add(secs as i64);
+    let private = private.unwrap_or(false);
+    if let Err(e) = database::create_reminder(
+        &ctx.data().db_pool,
+        database::NewReminder {
+            guild_id: guild_id.get(),
+            channel_id: ctx.channel_id().get(),
+            user_id: ctx.author().id.get(),
+            text: reminder_text,
+            remind_at,
+            private,
+            created_at: now,
+        },
+    )
+    .await
+    {
+        log::error!("remind: failed to persist reminder: {}", e);
+        reply_error(ctx, lang.remind_error.replacen("{}", &e.to_string(), 1)).await;
+        return Ok(());
+    }
+    let content = lang
+        .remind_created
+        .replacen("{}", &format_human_duration(secs), 1)
+        .replacen("{}", reminder_text, 1);
+    ctx.send(
+        poise::CreateReply::default()
+            .content(content)
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
+/// List your pending reminders in this server.
+#[poise::command(slash_command, rename = "reminders", user_cooldown = 3)]
+async fn reminders(ctx: Context<'_>) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+    let rows = database::list_pending_reminders_for_user(
+        &ctx.data().db_pool,
+        guild_id.get(),
+        ctx.author().id.get(),
+    )
+    .await
+    .unwrap_or_else(|e| {
+        log::error!("reminders: query failed: {}", e);
+        Vec::new()
+    });
+    if rows.is_empty() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.remind_none)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let now = now_unix();
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let remaining = (row.remind_at - now).max(0) as u64;
+            lang.remind_line
+                .replacen("{}", &row.id.to_string(), 1)
+                .replacen("{}", &format_human_duration(remaining), 1)
+                .replacen("{}", &clip_label(&row.text, 100), 1)
+        })
+        .collect();
+    let embed = serenity::CreateEmbed::new()
+        .title(&lang.remind_title)
+        .description(clip_label(&lines.join("\n"), 4000))
+        .colour(0x5865F2);
+    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+        .await?;
+    Ok(())
+}
+
+/// Cancel one of your pending reminders by id.
+#[poise::command(slash_command, rename = "remind-cancel", user_cooldown = 3)]
+async fn remind_cancel(
+    ctx: Context<'_>,
+    #[description = "ID del promemoria (vedi /reminders)"] id: i64,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+    // Scope the delete to the caller's guild as well as their user id.
+    let rows = database::list_pending_reminders_for_user(
+        &ctx.data().db_pool,
+        guild_id.get(),
+        ctx.author().id.get(),
+    )
+    .await
+    .unwrap_or_default();
+    if !rows.iter().any(|row| row.id == id) {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.remind_not_found)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let cancelled =
+        match database::cancel_reminder(&ctx.data().db_pool, id, ctx.author().id.get()).await {
+            Ok(cancelled) => cancelled,
+            Err(e) => {
+                log::error!("remind-cancel: database error: {}", e);
+                reply_error(ctx, lang.remind_error.replacen("{}", &e.to_string(), 1)).await;
+                return Ok(());
+            }
+        };
+    let message = if cancelled {
+        lang.remind_cancelled.replacen("{}", &id.to_string(), 1)
+    } else {
+        lang.remind_not_found.clone()
+    };
+    ctx.send(
+        poise::CreateReply::default()
+            .content(message)
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Background loop that marks expired polls ended and updates their message.
+async fn poll_expiry_loop(ctx: serenity::Context, db_pool: sqlx::SqlitePool) {
+    let lang = lang::Lang::new();
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+    loop {
+        interval.tick().await;
+        let now = now_unix();
+        let expired = match database::list_expired_open_polls(&db_pool, now).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                log::warn!("poll_expiry_loop: query failed: {}", e);
+                continue;
+            }
+        };
+        for mut poll in expired {
+            if let Err(e) = database::end_poll(&db_pool, poll.id).await {
+                log::warn!("poll_expiry_loop: failed to end poll {}: {}", poll.id, e);
+                continue;
+            }
+            poll.ended = true;
+            let counts = database::poll_vote_counts(&db_pool, poll.id)
+                .await
+                .unwrap_or_default();
+            let (embed, components) = build_poll_view(&poll, &counts, &lang, now);
+            let (Ok(channel_id), Ok(message_id)) = (
+                poll.channel_id.parse::<u64>(),
+                poll.message_id.parse::<u64>(),
+            ) else {
+                continue;
+            };
+            let edit = serenity::EditMessage::new()
+                .embed(embed)
+                .components(components);
+            if let Err(e) = serenity::ChannelId::new(channel_id)
+                .edit_message(&ctx.http, serenity::MessageId::new(message_id), edit)
+                .await
+            {
+                log::warn!(
+                    "poll_expiry_loop: could not update message for poll {}: {}",
+                    poll.id,
+                    e
+                );
+            }
+        }
+    }
+}
+
+/// Background scheduler that delivers due reminders (DM or channel).
+async fn reminder_loop(ctx: serenity::Context, db_pool: sqlx::SqlitePool) {
+    let lang = lang::Lang::new();
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+    loop {
+        interval.tick().await;
+        let due = match database::list_due_reminders(&db_pool, now_unix()).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                log::warn!("reminder_loop: query failed: {}", e);
+                continue;
+            }
+        };
+        for reminder in due {
+            let Ok(user_id) = reminder.user_id.parse::<u64>() else {
+                let _ = database::mark_reminder_delivered(&db_pool, reminder.id).await;
+                continue;
+            };
+            let mut delivered = false;
+            if reminder.private {
+                let dm_text = format!("⏰ {}", reminder.text);
+                delivered = serenity::UserId::new(user_id)
+                    .direct_message(&ctx, serenity::CreateMessage::new().content(dm_text))
+                    .await
+                    .is_ok();
+                if !delivered {
+                    log::warn!(
+                        "reminder_loop: DM delivery failed for reminder {}; falling back to channel",
+                        reminder.id
+                    );
+                }
+            }
+            if !delivered {
+                if let Ok(channel_id) = reminder.channel_id.parse::<u64>() {
+                    let channel_text = lang
+                        .remind_delivered
+                        .replacen("{}", &user_id.to_string(), 1)
+                        .replacen("{}", &reminder.text, 1);
+                    delivered = serenity::ChannelId::new(channel_id)
+                        .say(&ctx, channel_text)
+                        .await
+                        .is_ok();
+                }
+            }
+            if !delivered {
+                log::error!(
+                    "reminder_loop: could not deliver reminder {} in guild {}",
+                    reminder.id,
+                    reminder.guild_id
+                );
+            }
+            if let Err(e) = database::mark_reminder_delivered(&db_pool, reminder.id).await {
+                log::warn!(
+                    "reminder_loop: failed to mark reminder {} delivered: {}",
+                    reminder.id,
+                    e
+                );
+            }
+        }
+    }
+}
+
+/// Look up a word definition via dictionaryapi.dev, with LLM fallback.
+#[poise::command(slash_command, user_cooldown = 5)]
+async fn define(
+    ctx: Context<'_>,
+    #[description = "Parola da definire"] term: String,
+) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
+    let term = match utility::validate_define_term(&term) {
+        Ok(term) => term,
+        Err(()) => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(&lang.define_invalid_term)
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    ctx.defer_ephemeral().await?;
+
+    if let Some(cached) = definition_cache().get(&term) {
+        let mut embed = serenity::CreateEmbed::new()
+            .title(format!("📖 {}", cached.word))
+            .colour(0x5865F2);
+        if let Some(phonetic) = &cached.phonetic {
+            embed = embed.description(format!("*{}*", phonetic));
+        }
+        for entry in &cached.entries {
+            let field_name = if entry.part_of_speech.is_empty() {
+                "Definition"
+            } else {
+                entry.part_of_speech.as_str()
+            };
+            embed = embed.field(field_name, clip_label(&entry.definition, 1024), false);
+        }
+        embed = embed.footer(serenity::CreateEmbedFooter::new(
+            &lang.define_source_dictionary,
+        ));
+        ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
+
+    let url = format!(
+        "https://api.dictionaryapi.dev/api/v2/entries/en/{}",
+        urlencoding::encode(&term)
+    );
+    let fetched = async {
+        let client = http::client_with_timeout(8);
+        let response = client.get(&url).send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let payload: serde_json::Value = response.json().await.ok()?;
+        utility::parse_definition_response(&payload)
+    }
+    .await;
+
+    if let Some(definition) = fetched {
+        definition_cache().insert(&term, definition.clone());
+        let mut embed = serenity::CreateEmbed::new()
+            .title(format!("📖 {}", definition.word))
+            .colour(0x5865F2);
+        if let Some(phonetic) = &definition.phonetic {
+            embed = embed.description(format!("*{}*", phonetic));
+        }
+        for entry in &definition.entries {
+            let field_name = if entry.part_of_speech.is_empty() {
+                "Definition"
+            } else {
+                entry.part_of_speech.as_str()
+            };
+            embed = embed.field(field_name, clip_label(&entry.definition, 1024), false);
+        }
+        embed = embed.footer(serenity::CreateEmbedFooter::new(
+            &lang.define_source_dictionary,
+        ));
+        ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
+
+    if llm::is_configured() {
+        match llm::define(&term).await {
+            Ok(definition) => {
+                let embed = serenity::CreateEmbed::new()
+                    .title(format!("📖 {}", term))
+                    .description(clip_label(&definition, 2000))
+                    .colour(0x5865F2)
+                    .footer(serenity::CreateEmbedFooter::new(&lang.define_source_llm));
+                ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+                    .await?;
+                return Ok(());
+            }
+            Err(e) => {
+                log::warn!("define: LLM fallback failed for '{}': {}", term, e);
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(lang.define_error.replacen("{}", &e, 1))
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    }
+
+    ctx.send(
+        poise::CreateReply::default()
+            .content(lang.define_not_found.replacen("{}", &term, 1))
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Show how long the bot has been running.
+#[poise::command(slash_command, user_cooldown = 3)]
+async fn uptime(ctx: Context<'_>) -> Result<(), Error> {
+    let content = ctx
+        .data()
+        .lang
+        .uptime_message
+        .replacen("{}", &uptime_string(), 1);
+    ctx.send(
+        poise::CreateReply::default()
+            .content(content)
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Translate a selected message from Discord's message context menu (text
+/// only, no voice required). Target language: TRANSLATE_REPLY_TARGET (default en).
+#[poise::command(context_menu_command = "Traduci messaggio", user_cooldown = 5)]
+async fn translate_message(ctx: Context<'_>, message: serenity::Message) -> Result<(), Error> {
+    let Some(_guild_id) = ctx.guild_id() else {
+        reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+    if !llm::is_configured() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.ask_not_configured)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let text = message.content.trim();
+    if text.is_empty() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.translate_empty_message)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if text.chars().count() > 500 {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.ask_text_too_long)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let target = env::var("TRANSLATE_REPLY_TARGET")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "en".to_string());
+    ctx.defer_ephemeral().await?;
+    let reply = ctx
+        .send(
+            poise::CreateReply::default()
+                .content(
+                    lang.translating
+                        .replacen("{}", text, 1)
+                        .replacen("{}", &target, 1)
+                        .replacen("{}", "", 1),
+                )
+                .ephemeral(true),
+        )
+        .await?;
+    match llm::translate(text, &target).await {
+        Ok(translated) => {
+            let _ = database::insert_sentence(&ctx.data().db_pool, &translated).await;
+            let content =
+                lang.translate_result
+                    .replacen("{}", &target, 1)
+                    .replacen("{}", &translated, 1);
+            reply_edit(ctx, &reply, content).await;
+        }
+        Err(e) => {
+            log::error!("translate-message: LLM failed: {}", e);
+            ctx.data()
+                .error_tracker
+                .record_error(&BotError::api_error("llm", &e, None));
+            reply_edit(ctx, &reply, lang.ask_error.to_string()).await;
+        }
+    }
+    Ok(())
+}
+
 /// View or update per-guild bot settings.
 #[poise::command(slash_command, user_cooldown = 3)]
 async fn settings(
@@ -9089,7 +9834,7 @@ async fn main() {
             // CacheReady/GuildCreate handlers below; none are registered
             // globally. /clone carries default_member_permissions=ADMINISTRATOR
             // and its own single owner gate (is_clone_owner).
-            commands: vec![join(), leave(), stop(), speak(), random(), ask(), translate(), volume(), audio(), soundboard(), restart(), rename(), avatar(), help(), stats(), ping(), health(), joke(), disable(), enable(), createvoice(), myvoices(), deletevoice(), clone(), nickname(), rename_user(), move_user(), move_user_menu(), move_all(), disconnect_user(), disconnect_user_menu(), voicemute(), voicedeaf(), movebot(), tempnick(), allow(), deny(), access_list(), eavesdrop(), eavesdrop_exclude(), tempvoice(), queue(), queue_remove(), queue_clear(), queue_shuffle(), skip(), pause(), resume(), nowplaying(), loop_mode(), play_url(), play_next(), userinfo(), serverinfo(), reset_chat(), settings()],
+            commands: vec![join(), leave(), stop(), speak(), random(), ask(), translate(), volume(), audio(), soundboard(), restart(), rename(), avatar(), help(), stats(), ping(), health(), joke(), disable(), enable(), createvoice(), myvoices(), deletevoice(), clone(), nickname(), rename_user(), move_user(), move_user_menu(), move_all(), disconnect_user(), disconnect_user_menu(), voicemute(), voicedeaf(), movebot(), tempnick(), allow(), deny(), access_list(), eavesdrop(), eavesdrop_exclude(), tempvoice(), queue(), queue_remove(), queue_clear(), queue_shuffle(), skip(), pause(), resume(), nowplaying(), loop_mode(), play_url(), play_next(), userinfo(), serverinfo(), reset_chat(), settings(), poll(), remind(), reminders(), remind_cancel(), define(), uptime(), translate_message()],
             command_check: Some(|ctx| Box::pin(command_check(ctx))),
             pre_command: |ctx| {
                 Box::pin(async move {
@@ -9276,6 +10021,103 @@ async fn main() {
                                 }
                                 return Ok(());
                             }
+                            // Poll vote buttons.
+                            if let Some((poll_id, option_index)) =
+                                parse_poll_custom_id(&component.data.custom_id)
+                            {
+                                let Some(guild_id) = component.guild_id else {
+                                    return Ok(());
+                                };
+                                let Some(mut poll) =
+                                    database::get_poll(&data.db_pool, poll_id).await.unwrap_or(None)
+                                else {
+                                    let _ = component.create_response(
+                                        ctx,
+                                        serenity::CreateInteractionResponse::Message(
+                                            serenity::CreateInteractionResponseMessage::new()
+                                                .content(&data.lang.poll_not_found)
+                                                .ephemeral(true),
+                                        ),
+                                    ).await;
+                                    return Ok(());
+                                };
+                                let options: Vec<String> =
+                                    serde_json::from_str(&poll.options_json).unwrap_or_default();
+                                if poll.guild_id != guild_id.get().to_string()
+                                    || option_index >= options.len()
+                                {
+                                    let _ = component.create_response(
+                                        ctx,
+                                        serenity::CreateInteractionResponse::Message(
+                                            serenity::CreateInteractionResponseMessage::new()
+                                                .content(&data.lang.poll_invalid_option)
+                                                .ephemeral(true),
+                                        ),
+                                    ).await;
+                                    return Ok(());
+                                }
+                                let now = now_unix();
+                                let expired = poll.ended || now >= poll.expires_at;
+                                if expired {
+                                    if !poll.ended {
+                                        let _ = database::end_poll(&data.db_pool, poll.id).await;
+                                        poll.ended = true;
+                                    }
+                                    let counts = database::poll_vote_counts(&data.db_pool, poll.id)
+                                        .await
+                                        .unwrap_or_default();
+                                    let (embed, components) =
+                                        build_poll_view(&poll, &counts, &data.lang, now);
+                                    let _ = component.create_response(
+                                        ctx,
+                                        serenity::CreateInteractionResponse::UpdateMessage(
+                                            serenity::CreateInteractionResponseMessage::new()
+                                                .embed(embed)
+                                                .components(components),
+                                        ),
+                                    ).await;
+                                    return Ok(());
+                                }
+                                if let Err(e) = database::cast_poll_vote(
+                                    &data.db_pool,
+                                    poll_id,
+                                    component.user.id.get(),
+                                    option_index as i64,
+                                )
+                                .await
+                                {
+                                    log::error!("poll component: failed to persist vote: {}", e);
+                                    let _ = component.create_response(
+                                        ctx,
+                                        serenity::CreateInteractionResponse::Message(
+                                            serenity::CreateInteractionResponseMessage::new()
+                                                .content(
+                                                    data.lang
+                                                        .poll_error
+                                                        .replacen("{}", &e.to_string(), 1),
+                                                )
+                                                .ephemeral(true),
+                                        ),
+                                    ).await;
+                                    return Ok(());
+                                }
+                                let counts = database::poll_vote_counts(&data.db_pool, poll.id)
+                                    .await
+                                    .unwrap_or_default();
+                                let (embed, components) =
+                                    build_poll_view(&poll, &counts, &data.lang, now);
+                                component
+                                    .create_response(
+                                        ctx,
+                                        serenity::CreateInteractionResponse::UpdateMessage(
+                                            serenity::CreateInteractionResponseMessage::new()
+                                                .embed(embed)
+                                                .components(components),
+                                        ),
+                                    )
+                                    .await?;
+                                return Ok(());
+                            }
                             // Help button handler — shows command lists by category
                             if let Some(category) = component.data.custom_id.strip_prefix("help:") {
                                 let lang = &data.lang;
@@ -9319,6 +10161,8 @@ async fn main() {
                                         .color(0x99AAB5)
                                         .field("🤔 /ask", &lang.help_ask_desc, false)
                                         .field("🌐 /translate", &lang.help_translate_desc, false)
+                                        .field("🌐 Traduci messaggio", &lang.help_translate_reply_desc, false)
+                                        .field("📖 /define", &lang.help_define_desc, false)
                                         .field("🧹 /reset-chat", "Cancella la memoria della conversazione del server", false),
                                     "admin" => serenity::CreateEmbed::new()
                                         .title(&lang.help_title)
@@ -9375,6 +10219,13 @@ async fn main() {
                                         .field("🔁 /loop", "Imposta il loop: off, track o queue", false)
                                         .field("🤔 /ask", &lang.help_ask_desc, false)
                                         .field("🌐 /translate", &lang.help_translate_desc, false)
+                                        .field("🌐 Traduci messaggio", &lang.help_translate_reply_desc, false)
+                                        .field("📖 /define", &lang.help_define_desc, false)
+                                        .field("📊 /poll", &lang.help_poll_desc, false)
+                                        .field("⏰ /remind", &lang.help_remind_desc, false)
+                                        .field("📋 /reminders", &lang.help_reminders_desc, false)
+                                        .field("🗑️ /remind-cancel", &lang.help_remind_cancel_desc, false)
+                                        .field("⏱️ /uptime", &lang.help_uptime_desc, false)
                                         .field("🧹 /reset-chat", "Cancella la memoria della conversazione del server", false)
                                         .field("📊 /stats", &lang.help_stats_desc, false)
                                         .field("🏓 /ping", &lang.help_ping_desc, false)
@@ -9900,6 +10751,17 @@ async fn main() {
                 // Periodic cleanup of orphaned temp/cached audio files.
                 tokio::spawn(async move {
                     cleanup_orphan_files_loop().await;
+                });
+                // Background schedulers for /poll expiry and /remind delivery.
+                let scheduler_ctx = ctx.clone();
+                let scheduler_pool = db_pool.clone();
+                tokio::spawn(async move {
+                    poll_expiry_loop(scheduler_ctx, scheduler_pool).await;
+                });
+                let reminder_ctx = ctx.clone();
+                let reminder_pool = db_pool.clone();
+                tokio::spawn(async move {
+                    reminder_loop(reminder_ctx, reminder_pool).await;
                 });
 
                 // Initialize error tracker and language settings

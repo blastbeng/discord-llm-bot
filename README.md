@@ -155,7 +155,7 @@ Repository secrets needed by the workflow: `DOCKERHUB_USERNAME` and
 | `/speak <text> [voice] [effect]` | Synthesise and play text |
 | `/random [search] [voice] [effect]` | Play a random sentence, optionally filtered by text |
 | `/ask <question> [voice] [effect] [text_only] [web_search]` | Ask the LLM; speak the answer unless `text_only` is true. Conversation history is persisted per guild, and `web_search` can be toggled per request |
-| `/translate <text> <lang> [voice] [effect]` | Translate via LLM, then speak |
+| `/translate <text> <lang> [voice] [effect] [text_only]` | Translate via LLM, then speak (or reply in text with `text_only`) |
 | `/joke [voice] [effect]` | Fetch a random joke and speak it |
 | `/soundboard <search> [effect]` | Search MyInstants and play a chosen sound |
 | `/audio <file>` | Play an uploaded audio file |
@@ -174,13 +174,18 @@ Repository secrets needed by the workflow: `DOCKERHUB_USERNAME` and
 | `/allow @user\|@role [hours]`, `/deny @user\|@role`, `/access-list [page]` | Manage per-guild bot access (with optional expiry) |
 | `/eavesdrop`, `/eavesdrop-exclude [channel] [exclude]`, `/tempvoice <action>` | Per-guild eavesdrop and temporary-room controls |
 | `/createvoice`, `/myvoices`, `/deletevoice` | Voice cloning (see below) |
+| `/poll <question> <options> [duration_minutes]` | Create a persistent button poll (2-10 options separated by `\|`, `;` or newlines); results update on vote and at expiry |
+| `/remind <when> <text> [private]`, `/reminders`, `/remind-cancel <id>` | Persistent reminders (`30s`, `10m`, `2h`, `1d`, `1h30m`) delivered in the channel or by DM |
+| `/define <term>` | Dictionary lookup via dictionaryapi.dev (cached) with LLM fallback |
+| `/uptime` | Show bot uptime |
 | `/reset-chat` | Clear the persisted LLM conversation history |
 | `/settings` | Show effective per-guild settings |
 | `/restart`, `/rename`, `/avatar` | Admin only, home guild only |
 | `/clone @user <name>` | Owner-only command (server owner or `ADMIN_ID`; hidden from non-admins in Discord): record a user live and clone their voice |
 
 Right-click a user → Apps also exposes `Rinomina utente`, `Sposta utente` and
-`Disconnetti utente`.
+`Disconnetti utente`. Right-click a message → Apps → `Traduci messaggio`
+translates the message as text (no voice required) to `TRANSLATE_REPLY_TARGET`.
 
 Every audio command accepts `effect=none|chipmunk|demon|woman|random` and an
 optional voice; `random` picks a real effect (or none) uniformly.
