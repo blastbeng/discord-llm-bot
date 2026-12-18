@@ -63,7 +63,7 @@ jobs:
   audit:
     name: cargo audit (${{ matrix.crate }})
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -74,8 +74,12 @@ jobs:
             dir: telegram-bot
     steps:
       - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2.0.0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          ignore: RUSTSEC-2024-0436
-          working-directory: ${{ matrix.dir }}
+          workspaces: ${{ matrix.dir }} -> target
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Run cargo audit
+        working-directory: ${{ matrix.dir }}
+        run: cargo audit --ignore RUSTSEC-2024-0436
