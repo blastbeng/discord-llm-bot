@@ -10699,7 +10699,7 @@ async fn remind(
     if reminder_text.is_empty() {
         ctx.send(
             poise::CreateReply::default()
-                .content(&lang.remind_too_long)
+                .content(&lang.remind_text_empty)
                 .ephemeral(true),
         )
         .await?;
@@ -10730,6 +10730,16 @@ async fn remind(
         .await?;
         return Ok(());
     }
+    let private = private.unwrap_or(false);
+    if private && voice.is_some() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.remind_private_voice)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
     let (voice_name, voice_effect) = if voice.is_some() {
         match resolve_voice_and_effect(voice, effect, "Google").await {
             Ok((v, e)) => (Some(v), Some(e)),
@@ -10747,7 +10757,6 @@ async fn remind(
     };
     let now = now_unix();
     let remind_at = now.saturating_add(secs as i64);
-    let private = private.unwrap_or(false);
     if let Err(e) = database::create_reminder(
         &ctx.data().db_pool,
         database::NewReminder {
@@ -10963,8 +10972,10 @@ async fn reminder_loop(ctx: serenity::Context, db_pool: sqlx::SqlitePool) {
             let mut delivered = false;
 
             // Optional voice delivery: speak the reminder in the user's current
-            // voice channel through the shared TTS pipeline.
-            if let Some(voice) = reminder.voice.as_deref() {
+            // voice channel through the shared TTS pipeline. Never deliver a
+            // private reminder by voice, otherwise its text would leak into a
+            // public voice channel.
+            if let Some(voice) = reminder.voice.as_deref().filter(|_| !reminder.private) {
                 if guild_id_u64 != 0 {
                     let guild_id = serenity::GuildId::new(guild_id_u64);
                     let voice_channel = ctx.cache.guild(guild_id).and_then(|g| {
