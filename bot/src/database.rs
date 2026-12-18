@@ -56,8 +56,8 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    // Per-guild settings (currently playback volume). Persisted so a restart
-    // keeps the volume chosen with /volume or /settings.
+    // Per-guild settings (playback volume plus optional feature overrides).
+    // Persisted so a restart keeps the volume chosen with /volume or /settings.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS guild_settings (
             guild_id TEXT PRIMARY KEY,
@@ -67,6 +67,72 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+
+    // Feature overrides added later; NULL means "follow the env/default".
+    let guild_settings_columns: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, type FROM pragma_table_info('guild_settings')")
+            .fetch_all(pool)
+            .await?;
+    let has_guild_column = |column: &str| {
+        guild_settings_columns
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(column))
+    };
+    for (column, ddl) in [
+        (
+            "auto_join",
+            "ALTER TABLE guild_settings ADD COLUMN auto_join INTEGER",
+        ),
+        (
+            "auto_join_welcome",
+            "ALTER TABLE guild_settings ADD COLUMN auto_join_welcome INTEGER",
+        ),
+        (
+            "auto_join_goodbye",
+            "ALTER TABLE guild_settings ADD COLUMN auto_join_goodbye INTEGER",
+        ),
+        (
+            "auto_join_here_i_am",
+            "ALTER TABLE guild_settings ADD COLUMN auto_join_here_i_am INTEGER",
+        ),
+        (
+            "temp_voice_lobby",
+            "ALTER TABLE guild_settings ADD COLUMN temp_voice_lobby TEXT",
+        ),
+        (
+            "language",
+            "ALTER TABLE guild_settings ADD COLUMN language TEXT",
+        ),
+        (
+            "tts_cooldown_secs",
+            "ALTER TABLE guild_settings ADD COLUMN tts_cooldown_secs INTEGER",
+        ),
+        (
+            "llm_cooldown_secs",
+            "ALTER TABLE guild_settings ADD COLUMN llm_cooldown_secs INTEGER",
+        ),
+        (
+            "auto_join_idle_secs",
+            "ALTER TABLE guild_settings ADD COLUMN auto_join_idle_secs INTEGER",
+        ),
+        (
+            "manual_leave_cooldown_secs",
+            "ALTER TABLE guild_settings ADD COLUMN manual_leave_cooldown_secs INTEGER",
+        ),
+        (
+            "eavesdrop_min_secs",
+            "ALTER TABLE guild_settings ADD COLUMN eavesdrop_min_secs INTEGER",
+        ),
+        (
+            "eavesdrop_max_secs",
+            "ALTER TABLE guild_settings ADD COLUMN eavesdrop_max_secs INTEGER",
+        ),
+    ] {
+        if !has_guild_column(column) {
+            log::info!("init_db: adding {} column to guild_settings", column);
+            sqlx::query(ddl).execute(pool).await?;
+        }
+    }
 
     // Persistent /ask conversation history per guild (survives restarts).
     sqlx::query(
@@ -105,6 +171,162 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (guild_id, channel_id)
         )",
+    )
+    .execute(pool)
+    .await?;
+
+    // Temporary join-to-create voice rooms, persisted so a restart can
+    // recognize occupied rooms and clean up abandoned ones.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS temp_voice_channels (
+            channel_id TEXT PRIMARY KEY,
+            guild_id TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // Persistent polls and per-user votes (/poll).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS polls (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            author_id TEXT NOT NULL,
+            question TEXT NOT NULL,
+            options_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            ended INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_polls_expiry ON polls(ended, expires_at)")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS poll_votes (
+            poll_id INTEGER NOT NULL,
+            user_id TEXT NOT NULL,
+            option_index INTEGER NOT NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (poll_id, user_id)
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // Persistent reminders (/remind) delivered by a background scheduler.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            text TEXT NOT NULL,
+            remind_at INTEGER NOT NULL,
+            private INTEGER NOT NULL DEFAULT 0,
+            delivered INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(delivered, remind_at)")
+        .execute(pool)
+        .await?;
+
+    // Optional voice delivery for reminders (NULL = text only).
+    let reminder_columns: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, type FROM pragma_table_info('reminders')")
+            .fetch_all(pool)
+            .await?;
+    let has_reminder_column = |column: &str| {
+        reminder_columns
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(column))
+    };
+    if !has_reminder_column("voice") {
+        sqlx::query("ALTER TABLE reminders ADD COLUMN voice TEXT")
+            .execute(pool)
+            .await?;
+    }
+    if !has_reminder_column("effect") {
+        sqlx::query("ALTER TABLE reminders ADD COLUMN effect TEXT")
+            .execute(pool)
+            .await?;
+    }
+
+    // Local soundboard uploads (per guild), favorites and per-user last effect.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS soundboard_uploads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            uploaded_by TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            play_count INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(guild_id, name)
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_soundboard_uploads_guild
+         ON soundboard_uploads(guild_id, name)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS soundboard_favorites (
+            guild_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            sound_key TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, user_id, sound_key)
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS soundboard_last_effect (
+            guild_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            effect TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, user_id)
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // Scheduled channel messages (one-shot, daily or weekly) persisted across
+    // restarts and delivered by the scheduler loop.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS scheduled_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            author_id TEXT NOT NULL,
+            content TEXT NOT NULL,
+            next_run_at INTEGER NOT NULL,
+            recurrence TEXT NOT NULL DEFAULT 'none',
+            timezone_offset_minutes INTEGER NOT NULL DEFAULT 60,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            last_run_at INTEGER
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_scheduled_messages_due
+         ON scheduled_messages(active, next_run_at)",
     )
     .execute(pool)
     .await?;
@@ -621,6 +843,168 @@ pub async fn set_guild_volume(
     Ok(())
 }
 
+/// Per-guild feature overrides stored in `guild_settings`.
+/// `None` means "use the process-wide env/default value".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GuildSettings {
+    pub auto_join: Option<bool>,
+    pub auto_join_welcome: Option<bool>,
+    pub auto_join_goodbye: Option<bool>,
+    pub auto_join_here_i_am: Option<bool>,
+    pub temp_voice_lobby: Option<u64>,
+    pub language: Option<String>,
+    pub tts_cooldown_secs: Option<u64>,
+    pub llm_cooldown_secs: Option<u64>,
+    pub auto_join_idle_secs: Option<u64>,
+    pub manual_leave_cooldown_secs: Option<u64>,
+    pub eavesdrop_min_secs: Option<u64>,
+    pub eavesdrop_max_secs: Option<u64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct GuildSettingsRow {
+    auto_join: Option<i64>,
+    auto_join_welcome: Option<i64>,
+    auto_join_goodbye: Option<i64>,
+    auto_join_here_i_am: Option<i64>,
+    temp_voice_lobby: Option<String>,
+    language: Option<String>,
+    tts_cooldown_secs: Option<i64>,
+    llm_cooldown_secs: Option<i64>,
+    auto_join_idle_secs: Option<i64>,
+    manual_leave_cooldown_secs: Option<i64>,
+    eavesdrop_min_secs: Option<i64>,
+    eavesdrop_max_secs: Option<i64>,
+}
+
+fn opt_bool_to_int(value: Option<bool>) -> Option<i64> {
+    value.map(|v| if v { 1 } else { 0 })
+}
+
+fn opt_u64_to_text(value: Option<u64>) -> Option<String> {
+    value.map(|v| v.to_string())
+}
+
+/// Load the per-guild settings row, returning defaults when none exists yet.
+pub async fn load_guild_settings(
+    pool: &SqlitePool,
+    guild_id: u64,
+) -> Result<GuildSettings, sqlx::Error> {
+    let row: Option<GuildSettingsRow> = sqlx::query_as(
+        "SELECT auto_join, auto_join_welcome, auto_join_goodbye,
+                auto_join_here_i_am, temp_voice_lobby, language,
+                tts_cooldown_secs, llm_cooldown_secs,
+                auto_join_idle_secs, manual_leave_cooldown_secs,
+                eavesdrop_min_secs, eavesdrop_max_secs
+         FROM guild_settings WHERE guild_id = ?",
+    )
+    .bind(guild_id.to_string())
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(GuildSettings::default());
+    };
+    Ok(GuildSettings {
+        auto_join: row.auto_join.map(|v| v != 0),
+        auto_join_welcome: row.auto_join_welcome.map(|v| v != 0),
+        auto_join_goodbye: row.auto_join_goodbye.map(|v| v != 0),
+        auto_join_here_i_am: row.auto_join_here_i_am.map(|v| v != 0),
+        temp_voice_lobby: row
+            .temp_voice_lobby
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v != 0),
+        language: row.language.filter(|v| !v.trim().is_empty()),
+        tts_cooldown_secs: row
+            .tts_cooldown_secs
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| *v > 0),
+        llm_cooldown_secs: row
+            .llm_cooldown_secs
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| *v > 0),
+        auto_join_idle_secs: row
+            .auto_join_idle_secs
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| *v > 0),
+        manual_leave_cooldown_secs: row
+            .manual_leave_cooldown_secs
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| *v > 0),
+        eavesdrop_min_secs: row
+            .eavesdrop_min_secs
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| *v > 0),
+        eavesdrop_max_secs: row
+            .eavesdrop_max_secs
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| *v > 0),
+    })
+}
+
+/// Persist the per-guild feature overrides without touching the volume.
+pub async fn save_guild_settings(
+    pool: &SqlitePool,
+    guild_id: u64,
+    settings: &GuildSettings,
+) -> Result<(), sqlx::Error> {
+    let language = settings
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_lowercase());
+    sqlx::query(
+        "INSERT INTO guild_settings
+            (guild_id, auto_join, auto_join_welcome, auto_join_goodbye,
+             auto_join_here_i_am, temp_voice_lobby, language,
+             tts_cooldown_secs, llm_cooldown_secs,
+             auto_join_idle_secs, manual_leave_cooldown_secs,
+             eavesdrop_min_secs, eavesdrop_max_secs, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+         ON CONFLICT(guild_id) DO UPDATE SET
+            auto_join = excluded.auto_join,
+            auto_join_welcome = excluded.auto_join_welcome,
+            auto_join_goodbye = excluded.auto_join_goodbye,
+            auto_join_here_i_am = excluded.auto_join_here_i_am,
+            temp_voice_lobby = excluded.temp_voice_lobby,
+            language = excluded.language,
+            tts_cooldown_secs = excluded.tts_cooldown_secs,
+            llm_cooldown_secs = excluded.llm_cooldown_secs,
+            auto_join_idle_secs = excluded.auto_join_idle_secs,
+            manual_leave_cooldown_secs = excluded.manual_leave_cooldown_secs,
+            eavesdrop_min_secs = excluded.eavesdrop_min_secs,
+            eavesdrop_max_secs = excluded.eavesdrop_max_secs,
+            updated_at = CURRENT_TIMESTAMP",
+    )
+    .bind(guild_id.to_string())
+    .bind(opt_bool_to_int(settings.auto_join))
+    .bind(opt_bool_to_int(settings.auto_join_welcome))
+    .bind(opt_bool_to_int(settings.auto_join_goodbye))
+    .bind(opt_bool_to_int(settings.auto_join_here_i_am))
+    .bind(opt_u64_to_text(settings.temp_voice_lobby))
+    .bind(language)
+    .bind(settings.tts_cooldown_secs.map(|v| v as i64))
+    .bind(settings.llm_cooldown_secs.map(|v| v as i64))
+    .bind(settings.auto_join_idle_secs.map(|v| v as i64))
+    .bind(settings.manual_leave_cooldown_secs.map(|v| v as i64))
+    .bind(settings.eavesdrop_min_secs.map(|v| v as i64))
+    .bind(settings.eavesdrop_max_secs.map(|v| v as i64))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Effective language for a guild: the per-guild override when set, otherwise
+/// the process-wide `LANG` env variable (default `ita`).
+pub async fn guild_language(pool: &SqlitePool, guild_id: u64) -> String {
+    match load_guild_settings(pool, guild_id).await {
+        Ok(settings) => settings
+            .language
+            .unwrap_or_else(|| std::env::var("LANG").unwrap_or_else(|_| "ita".to_string())),
+        Err(_) => std::env::var("LANG").unwrap_or_else(|_| "ita".to_string()),
+    }
+}
+
 /// Check whether a user is allowed to use the bot in a guild, through either
 /// a direct user grant or one of their role grants.
 pub async fn is_bot_user_allowed(
@@ -802,6 +1186,620 @@ pub async fn list_eavesdrop_excluded_channels(
     Ok(ids.into_iter().filter_map(|s| s.parse().ok()).collect())
 }
 
+/// Persist a temporary voice room created for a user.
+pub async fn save_temp_voice_channel(
+    pool: &SqlitePool,
+    channel_id: u64,
+    guild_id: u64,
+    owner_id: u64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO temp_voice_channels (channel_id, guild_id, owner_id)
+         VALUES (?, ?, ?)
+         ON CONFLICT(channel_id) DO UPDATE SET
+            guild_id = excluded.guild_id,
+            owner_id = excluded.owner_id",
+    )
+    .bind(channel_id.to_string())
+    .bind(guild_id.to_string())
+    .bind(owner_id.to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Remove a temporary voice room row.
+pub async fn delete_temp_voice_channel(
+    pool: &SqlitePool,
+    channel_id: u64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM temp_voice_channels WHERE channel_id = ?")
+        .bind(channel_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Load all persisted temporary voice rooms as `(channel_id, guild_id, owner_id)`.
+pub async fn load_temp_voice_channels(
+    pool: &SqlitePool,
+) -> Result<Vec<(u64, u64, u64)>, sqlx::Error> {
+    let rows: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT channel_id, guild_id, owner_id FROM temp_voice_channels")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(c, g, o)| Some((c.parse().ok()?, g.parse().ok()?, o.parse().ok()?)))
+        .collect())
+}
+
+/// A persisted poll row.
+#[derive(sqlx::FromRow, Clone, Debug)]
+pub struct PollRecord {
+    pub id: i64,
+    pub guild_id: String,
+    pub channel_id: String,
+    pub message_id: String,
+    pub question: String,
+    pub options_json: String,
+    pub expires_at: i64,
+    pub ended: bool,
+}
+
+/// Inputs needed to persist a new poll.
+pub struct NewPoll<'a> {
+    pub guild_id: u64,
+    pub channel_id: u64,
+    pub message_id: u64,
+    pub author_id: u64,
+    pub question: &'a str,
+    pub options: &'a [String],
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// Insert a new poll and return its generated id.
+pub async fn create_poll(pool: &SqlitePool, poll: NewPoll<'_>) -> Result<i64, sqlx::Error> {
+    let options_json = serde_json::to_string(poll.options)
+        .map_err(|e| sqlx::Error::Protocol(format!("poll options serialization failed: {e}")))?;
+    let result = sqlx::query(
+        "INSERT INTO polls
+         (guild_id, channel_id, message_id, author_id, question, options_json, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(poll.guild_id.to_string())
+    .bind(poll.channel_id.to_string())
+    .bind(poll.message_id.to_string())
+    .bind(poll.author_id.to_string())
+    .bind(poll.question)
+    .bind(options_json)
+    .bind(poll.created_at)
+    .bind(poll.expires_at)
+    .execute(pool)
+    .await?;
+    Ok(result.last_insert_rowid())
+}
+
+pub async fn get_poll(pool: &SqlitePool, poll_id: i64) -> Result<Option<PollRecord>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, guild_id, channel_id, message_id, question, options_json,
+                expires_at, ended
+         FROM polls WHERE id = ?",
+    )
+    .bind(poll_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Record or change a user's vote on a poll. Returns true when a vote was
+/// stored (either new or changed).
+pub async fn cast_poll_vote(
+    pool: &SqlitePool,
+    poll_id: i64,
+    user_id: u64,
+    option_index: i64,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "INSERT INTO poll_votes (poll_id, user_id, option_index)
+         VALUES (?, ?, ?)
+         ON CONFLICT(poll_id, user_id) DO UPDATE SET
+            option_index = excluded.option_index,
+            updated_at = CURRENT_TIMESTAMP
+         WHERE poll_votes.option_index != excluded.option_index",
+    )
+    .bind(poll_id)
+    .bind(user_id.to_string())
+    .bind(option_index)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Vote counts per option index for a poll, sorted by option index.
+pub async fn poll_vote_counts(
+    pool: &SqlitePool,
+    poll_id: i64,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT option_index, COUNT(*) FROM poll_votes
+         WHERE poll_id = ? GROUP BY option_index ORDER BY option_index",
+    )
+    .bind(poll_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn end_poll(pool: &SqlitePool, poll_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE polls SET ended = 1 WHERE id = ?")
+        .bind(poll_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Open polls whose deadline has passed.
+pub async fn list_expired_open_polls(
+    pool: &SqlitePool,
+    now: i64,
+) -> Result<Vec<PollRecord>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, guild_id, channel_id, message_id, question, options_json,
+                expires_at, ended
+         FROM polls
+         WHERE ended = 0 AND expires_at <= ?
+         ORDER BY expires_at
+         LIMIT 50",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await
+}
+
+/// A persisted reminder row.
+#[derive(sqlx::FromRow, Clone, Debug)]
+pub struct ReminderRecord {
+    pub id: i64,
+    pub guild_id: String,
+    pub channel_id: String,
+    pub user_id: String,
+    pub text: String,
+    pub remind_at: i64,
+    pub private: bool,
+    pub voice: Option<String>,
+    pub effect: Option<String>,
+}
+
+/// Inputs needed to persist a new reminder.
+pub struct NewReminder<'a> {
+    pub guild_id: u64,
+    pub channel_id: u64,
+    pub user_id: u64,
+    pub text: &'a str,
+    pub remind_at: i64,
+    pub private: bool,
+    pub voice: Option<&'a str>,
+    pub effect: Option<&'a str>,
+    pub created_at: i64,
+}
+
+/// Insert a reminder and return its generated id.
+pub async fn create_reminder(
+    pool: &SqlitePool,
+    reminder: NewReminder<'_>,
+) -> Result<i64, sqlx::Error> {
+    let result = sqlx::query(
+        "INSERT INTO reminders
+         (guild_id, channel_id, user_id, text, remind_at, private, voice, effect, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(reminder.guild_id.to_string())
+    .bind(reminder.channel_id.to_string())
+    .bind(reminder.user_id.to_string())
+    .bind(reminder.text)
+    .bind(reminder.remind_at)
+    .bind(reminder.private as i64)
+    .bind(reminder.voice)
+    .bind(reminder.effect)
+    .bind(reminder.created_at)
+    .execute(pool)
+    .await?;
+    Ok(result.last_insert_rowid())
+}
+
+/// Count pending (not yet delivered) reminders for a user in a guild.
+pub async fn count_pending_reminders(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reminders
+         WHERE guild_id = ? AND user_id = ? AND delivered = 0",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn list_pending_reminders_for_user(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+) -> Result<Vec<ReminderRecord>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, guild_id, channel_id, user_id, text, remind_at, private, voice, effect
+         FROM reminders
+         WHERE guild_id = ? AND user_id = ? AND delivered = 0
+         ORDER BY remind_at, id",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .fetch_all(pool)
+    .await
+}
+
+/// Delete a pending reminder owned by `user_id`. Returns true when a row was
+/// removed.
+pub async fn cancel_reminder(
+    pool: &SqlitePool,
+    reminder_id: i64,
+    user_id: u64,
+) -> Result<bool, sqlx::Error> {
+    let result =
+        sqlx::query("DELETE FROM reminders WHERE id = ? AND user_id = ? AND delivered = 0")
+            .bind(reminder_id)
+            .bind(user_id.to_string())
+            .execute(pool)
+            .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Reminders that are due for delivery.
+pub async fn list_due_reminders(
+    pool: &SqlitePool,
+    now: i64,
+) -> Result<Vec<ReminderRecord>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, guild_id, channel_id, user_id, text, remind_at, private, voice, effect
+         FROM reminders
+         WHERE delivered = 0 AND remind_at <= ?
+         ORDER BY remind_at, id
+         LIMIT 50",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await
+}
+
+/// Mark a reminder as delivered (keeps the row for auditing, hidden from
+/// pending lists).
+pub async fn mark_reminder_delivered(
+    pool: &SqlitePool,
+    reminder_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE reminders SET delivered = 1 WHERE id = ?")
+        .bind(reminder_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// A local soundboard upload stored for a guild.
+#[derive(sqlx::FromRow, Clone, Debug)]
+#[allow(dead_code)]
+pub struct SoundboardUpload {
+    pub id: i64,
+    pub guild_id: String,
+    pub name: String,
+    pub file_path: String,
+    pub uploaded_by: String,
+    pub created_at: i64,
+    pub play_count: i64,
+}
+
+/// Insert or replace a guild-local soundboard upload, returning its id.
+pub async fn upsert_soundboard_upload(
+    pool: &SqlitePool,
+    guild_id: u64,
+    name: &str,
+    file_path: &str,
+    uploaded_by: u64,
+    created_at: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO soundboard_uploads
+            (guild_id, name, file_path, uploaded_by, created_at, play_count)
+         VALUES (?, ?, ?, ?, ?, 0)
+         ON CONFLICT(guild_id, name) DO UPDATE SET
+            file_path = excluded.file_path,
+            uploaded_by = excluded.uploaded_by,
+            created_at = excluded.created_at,
+            play_count = 0",
+    )
+    .bind(guild_id.to_string())
+    .bind(name)
+    .bind(file_path)
+    .bind(uploaded_by.to_string())
+    .bind(created_at)
+    .execute(pool)
+    .await?;
+    let id: i64 =
+        sqlx::query_scalar("SELECT id FROM soundboard_uploads WHERE guild_id = ? AND name = ?")
+            .bind(guild_id.to_string())
+            .bind(name)
+            .fetch_one(pool)
+            .await?;
+    Ok(id)
+}
+
+pub async fn list_soundboard_uploads(
+    pool: &SqlitePool,
+    guild_id: u64,
+) -> Result<Vec<SoundboardUpload>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, guild_id, name, file_path, uploaded_by, created_at, play_count
+         FROM soundboard_uploads
+         WHERE guild_id = ?
+         ORDER BY play_count DESC, name COLLATE NOCASE",
+    )
+    .bind(guild_id.to_string())
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn increment_soundboard_upload_plays(
+    pool: &SqlitePool,
+    upload_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE soundboard_uploads SET play_count = play_count + 1 WHERE id = ?")
+        .bind(upload_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Delete a local upload by name; returns its stored file path when removed.
+pub async fn delete_soundboard_upload(
+    pool: &SqlitePool,
+    guild_id: u64,
+    name: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT file_path FROM soundboard_uploads WHERE guild_id = ? AND name = ?")
+            .bind(guild_id.to_string())
+            .bind(name)
+            .fetch_optional(pool)
+            .await?;
+    if let Some((path,)) = row {
+        sqlx::query("DELETE FROM soundboard_uploads WHERE guild_id = ? AND name = ?")
+            .bind(guild_id.to_string())
+            .bind(name)
+            .execute(pool)
+            .await?;
+        return Ok(Some(path));
+    }
+    Ok(None)
+}
+
+/// Toggle a favorite for a user; returns true when the sound is now a favorite.
+pub async fn toggle_soundboard_favorite(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+    sound_key: &str,
+) -> Result<bool, sqlx::Error> {
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM soundboard_favorites
+         WHERE guild_id = ? AND user_id = ? AND sound_key = ?",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .bind(sound_key)
+    .fetch_optional(pool)
+    .await?;
+    if existing.is_some() {
+        sqlx::query(
+            "DELETE FROM soundboard_favorites
+             WHERE guild_id = ? AND user_id = ? AND sound_key = ?",
+        )
+        .bind(guild_id.to_string())
+        .bind(user_id.to_string())
+        .bind(sound_key)
+        .execute(pool)
+        .await?;
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO soundboard_favorites (guild_id, user_id, sound_key, created_at)
+         VALUES (?, ?, ?, CAST(strftime('%s','now') AS INTEGER))",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .bind(sound_key)
+    .execute(pool)
+    .await?;
+    Ok(true)
+}
+
+pub async fn list_soundboard_favorites(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT sound_key FROM soundboard_favorites
+         WHERE guild_id = ? AND user_id = ?
+         ORDER BY created_at DESC",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn get_soundboard_last_effect(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT effect FROM soundboard_last_effect WHERE guild_id = ? AND user_id = ?",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn set_soundboard_last_effect(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+    effect: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO soundboard_last_effect (guild_id, user_id, effect, updated_at)
+         VALUES (?, ?, ?, CAST(strftime('%s','now') AS INTEGER))
+         ON CONFLICT(guild_id, user_id) DO UPDATE SET
+            effect = excluded.effect,
+            updated_at = excluded.updated_at",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .bind(effect)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A scheduled channel message.
+#[derive(sqlx::FromRow, Clone, Debug)]
+#[allow(dead_code)]
+pub struct ScheduledMessage {
+    pub id: i64,
+    pub guild_id: String,
+    pub channel_id: String,
+    pub author_id: String,
+    pub content: String,
+    pub next_run_at: i64,
+    pub recurrence: String,
+    pub timezone_offset_minutes: i64,
+    pub active: bool,
+}
+
+pub struct NewScheduledMessage<'a> {
+    pub guild_id: u64,
+    pub channel_id: u64,
+    pub author_id: u64,
+    pub content: &'a str,
+    pub next_run_at: i64,
+    pub recurrence: &'a str,
+    pub timezone_offset_minutes: i64,
+    pub created_at: i64,
+}
+
+pub async fn create_scheduled_message(
+    pool: &SqlitePool,
+    message: NewScheduledMessage<'_>,
+) -> Result<i64, sqlx::Error> {
+    let result = sqlx::query(
+        "INSERT INTO scheduled_messages
+            (guild_id, channel_id, author_id, content, next_run_at,
+             recurrence, timezone_offset_minutes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(message.guild_id.to_string())
+    .bind(message.channel_id.to_string())
+    .bind(message.author_id.to_string())
+    .bind(message.content)
+    .bind(message.next_run_at)
+    .bind(message.recurrence)
+    .bind(message.timezone_offset_minutes)
+    .bind(message.created_at)
+    .execute(pool)
+    .await?;
+    Ok(result.last_insert_rowid())
+}
+
+pub async fn list_scheduled_messages_for_guild(
+    pool: &SqlitePool,
+    guild_id: u64,
+) -> Result<Vec<ScheduledMessage>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, guild_id, channel_id, author_id, content, next_run_at,
+                recurrence, timezone_offset_minutes, active
+         FROM scheduled_messages
+         WHERE guild_id = ? AND active = 1
+         ORDER BY next_run_at, id
+         LIMIT 50",
+    )
+    .bind(guild_id.to_string())
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_due_scheduled_messages(
+    pool: &SqlitePool,
+    now: i64,
+) -> Result<Vec<ScheduledMessage>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, guild_id, channel_id, author_id, content, next_run_at,
+                recurrence, timezone_offset_minutes, active
+         FROM scheduled_messages
+         WHERE active = 1 AND next_run_at <= ?
+         ORDER BY next_run_at, id
+         LIMIT 50",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn deactivate_scheduled_message(
+    pool: &SqlitePool,
+    id: i64,
+    last_run_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE scheduled_messages SET active = 0, last_run_at = ? WHERE id = ?")
+        .bind(last_run_at)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn reschedule_scheduled_message(
+    pool: &SqlitePool,
+    id: i64,
+    next_run_at: i64,
+    last_run_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE scheduled_messages SET next_run_at = ?, last_run_at = ? WHERE id = ?")
+        .bind(next_run_at)
+        .bind(last_run_at)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn cancel_scheduled_message(
+    pool: &SqlitePool,
+    guild_id: u64,
+    id: i64,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE scheduled_messages SET active = 0 WHERE id = ? AND guild_id = ? AND active = 1",
+    )
+    .bind(id)
+    .bind(guild_id.to_string())
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Get comprehensive database statistics
 pub async fn get_db_statistics(pool: &SqlitePool) -> Result<String, sqlx::Error> {
     // Fetch various metrics from the database
@@ -952,6 +1950,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guild_settings_overrides_are_per_guild_and_preserve_volume() {
+        let pool = test_pool().await;
+        // Defaults when no row exists.
+        assert_eq!(
+            load_guild_settings(&pool, 10).await.unwrap(),
+            GuildSettings::default()
+        );
+        assert_eq!(
+            load_guild_settings(&pool, 11).await.unwrap(),
+            GuildSettings::default()
+        );
+
+        set_guild_volume(&pool, 10, 0.33).await.unwrap();
+        let settings_10 = GuildSettings {
+            auto_join: Some(true),
+            auto_join_welcome: Some(false),
+            auto_join_goodbye: Some(true),
+            auto_join_here_i_am: Some(true),
+            temp_voice_lobby: Some(1234),
+            language: Some("ENG".to_string()),
+            tts_cooldown_secs: Some(5),
+            llm_cooldown_secs: Some(15),
+            auto_join_idle_secs: Some(90),
+            manual_leave_cooldown_secs: Some(300),
+            eavesdrop_min_secs: Some(60),
+            eavesdrop_max_secs: Some(120),
+        };
+        save_guild_settings(&pool, 10, &settings_10).await.unwrap();
+        let settings_11 = GuildSettings {
+            auto_join: Some(false),
+            language: Some("ita".to_string()),
+            ..GuildSettings::default()
+        };
+        save_guild_settings(&pool, 11, &settings_11).await.unwrap();
+
+        let loaded_10 = load_guild_settings(&pool, 10).await.unwrap();
+        assert_eq!(loaded_10.auto_join, Some(true));
+        assert_eq!(loaded_10.auto_join_welcome, Some(false));
+        assert_eq!(loaded_10.temp_voice_lobby, Some(1234));
+        assert_eq!(loaded_10.language.as_deref(), Some("eng"));
+        assert_eq!(loaded_10.tts_cooldown_secs, Some(5));
+        assert_eq!(loaded_10.llm_cooldown_secs, Some(15));
+        assert_eq!(loaded_10.auto_join_idle_secs, Some(90));
+        assert_eq!(loaded_10.manual_leave_cooldown_secs, Some(300));
+        assert_eq!(loaded_10.eavesdrop_min_secs, Some(60));
+        assert_eq!(loaded_10.eavesdrop_max_secs, Some(120));
+
+        let loaded_11 = load_guild_settings(&pool, 11).await.unwrap();
+        assert_eq!(loaded_11.auto_join, Some(false));
+        assert_eq!(loaded_11.auto_join_welcome, None);
+        assert_eq!(loaded_11.language.as_deref(), Some("ita"));
+
+        // Saving feature settings must not reset the persisted volume.
+        let volumes = load_guild_volumes(&pool).await.unwrap();
+        assert!((volumes.get(&10).copied().unwrap() - 0.33).abs() < 0.001);
+        assert!((volumes.get(&11).copied().unwrap() - 1.0).abs() < 0.001);
+
+        // Clearing the overrides restores defaults for that guild only.
+        save_guild_settings(&pool, 10, &GuildSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            load_guild_settings(&pool, 10).await.unwrap(),
+            GuildSettings::default()
+        );
+        assert_eq!(
+            load_guild_settings(&pool, 11).await.unwrap().auto_join,
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
     async fn conversation_history_persists_trims_and_resets() {
         let pool = test_pool().await;
         append_conversation_messages(&pool, 1, &[("user", "q1"), ("assistant", "a1")], 20)
@@ -1007,12 +2077,165 @@ mod tests {
             list_eavesdrop_excluded_channels(&pool, 1).await.unwrap(),
             vec![111, 222]
         );
-        assert!(list_eavesdrop_excluded_channels(&pool, 2).await.unwrap().is_empty());
-        assert!(remove_eavesdrop_excluded_channel(&pool, 1, 111).await.unwrap());
-        assert!(!remove_eavesdrop_excluded_channel(&pool, 1, 111).await.unwrap());
+        assert!(list_eavesdrop_excluded_channels(&pool, 2)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(remove_eavesdrop_excluded_channel(&pool, 1, 111)
+            .await
+            .unwrap());
+        assert!(!remove_eavesdrop_excluded_channel(&pool, 1, 111)
+            .await
+            .unwrap());
         assert_eq!(
             list_eavesdrop_excluded_channels(&pool, 1).await.unwrap(),
             vec![222]
         );
+    }
+
+    #[tokio::test]
+    async fn temp_voice_channels_persist_and_delete() {
+        let pool = test_pool().await;
+        save_temp_voice_channel(&pool, 500, 1, 42).await.unwrap();
+        save_temp_voice_channel(&pool, 501, 1, 43).await.unwrap();
+        let mut loaded = load_temp_voice_channels(&pool).await.unwrap();
+        loaded.sort();
+        assert_eq!(loaded, vec![(500, 1, 42), (501, 1, 43)]);
+        delete_temp_voice_channel(&pool, 500).await.unwrap();
+        assert_eq!(
+            load_temp_voice_channels(&pool).await.unwrap(),
+            vec![(501, 1, 43)]
+        );
+    }
+
+    #[tokio::test]
+    async fn polls_persist_votes_and_expiry() {
+        let pool = test_pool().await;
+        let options = vec!["Rust".to_string(), "Python".to_string()];
+        let id = create_poll(
+            &pool,
+            NewPoll {
+                guild_id: 1,
+                channel_id: 222,
+                message_id: 333,
+                author_id: 42,
+                question: "Best language?",
+                options: &options,
+                created_at: 100,
+                expires_at: 200,
+            },
+        )
+        .await
+        .unwrap();
+        let poll = get_poll(&pool, id).await.unwrap().unwrap();
+        assert_eq!(poll.question, "Best language?");
+        assert_eq!(poll.options_json, "[\"Rust\",\"Python\"]");
+        assert!(!poll.ended);
+
+        // Voting twice changes the existing vote instead of adding a second.
+        assert!(cast_poll_vote(&pool, id, 7, 0).await.unwrap());
+        assert!(!cast_poll_vote(&pool, id, 7, 0).await.unwrap());
+        assert!(cast_poll_vote(&pool, id, 8, 1).await.unwrap());
+        assert_eq!(
+            poll_vote_counts(&pool, id).await.unwrap(),
+            vec![(0, 1), (1, 1)]
+        );
+        assert!(cast_poll_vote(&pool, id, 7, 1).await.unwrap());
+        assert_eq!(poll_vote_counts(&pool, id).await.unwrap(), vec![(1, 2)]);
+
+        // Expired open polls are returned, ended ones are not.
+        assert!(list_expired_open_polls(&pool, 150)
+            .await
+            .unwrap()
+            .is_empty());
+        let expired = list_expired_open_polls(&pool, 250).await.unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, id);
+        end_poll(&pool, id).await.unwrap();
+        assert!(get_poll(&pool, id).await.unwrap().unwrap().ended);
+        assert!(list_expired_open_polls(&pool, 250)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn reminders_persist_cancel_and_deliver() {
+        let pool = test_pool().await;
+        let first = create_reminder(
+            &pool,
+            NewReminder {
+                guild_id: 1,
+                channel_id: 222,
+                user_id: 42,
+                text: "drink water",
+                remind_at: 150,
+                private: false,
+                created_at: 100,
+                voice: None,
+                effect: None,
+            },
+        )
+        .await
+        .unwrap();
+        let second = create_reminder(
+            &pool,
+            NewReminder {
+                guild_id: 1,
+                channel_id: 222,
+                user_id: 42,
+                text: "private note",
+                remind_at: 250,
+                private: true,
+                created_at: 100,
+                voice: None,
+                effect: None,
+            },
+        )
+        .await
+        .unwrap();
+        let other_user = create_reminder(
+            &pool,
+            NewReminder {
+                guild_id: 1,
+                channel_id: 222,
+                user_id: 43,
+                text: "other",
+                remind_at: 150,
+                private: false,
+                created_at: 100,
+                voice: None,
+                effect: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_pending_reminders(&pool, 1, 42).await.unwrap(), 2);
+        assert_eq!(count_pending_reminders(&pool, 2, 42).await.unwrap(), 0);
+
+        let pending = list_pending_reminders_for_user(&pool, 1, 42).await.unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].id, first);
+        assert!(!pending[0].private);
+        assert!(pending[1].private);
+
+        // Due lookup only returns reminders at/before `now` and respects order.
+        let due = list_due_reminders(&pool, 200).await.unwrap();
+        assert_eq!(due.len(), 2);
+        assert!(due.iter().any(|r| r.id == first && r.user_id == "42"));
+        assert!(due.iter().any(|r| r.id == other_user && r.user_id == "43"));
+
+        // A user cannot cancel someone else's reminder.
+        assert!(!cancel_reminder(&pool, other_user, 42).await.unwrap());
+        assert!(cancel_reminder(&pool, second, 42).await.unwrap());
+        assert!(!cancel_reminder(&pool, second, 42).await.unwrap());
+
+        mark_reminder_delivered(&pool, first).await.unwrap();
+        assert!(list_due_reminders(&pool, 200)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.id != first));
+        assert_eq!(count_pending_reminders(&pool, 1, 42).await.unwrap(), 0);
     }
 }

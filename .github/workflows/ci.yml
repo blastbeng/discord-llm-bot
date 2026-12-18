@@ -26,12 +26,12 @@ jobs:
         include:
           - crate: discord-llm-bot
             dir: bot
-            toolchain: "1.89.0"
+            toolchain: "1.96.0"
           - crate: telegram-bot
             dir: telegram-bot
             toolchain: "1.96.0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install system dependencies
         run: |
@@ -61,12 +61,64 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
   audit:
-    name: cargo audit
+    name: cargo audit (${{ matrix.crate }})
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: discord-llm-bot
+            dir: bot
+            # Residual advisories with no fixed upstream release:
+            # - RUSTSEC-2024-0436 unmaintained `paste` (macro-only, build time)
+            # - RUSTSEC-2025-0044 `slice-ring-buffer` via `minimp3` (only the
+            #   decoder is used); no newer minimp3 release fixes it.
+            # - RUSTSEC-2026-0293 `ringbuf` via `songbird` (no 0.4.x fix).
+            # - RUSTSEC-2026-0346/0349 `rustls 0.22` and RUSTSEC-2026-0104,
+            #   0099, 0098, 0382, 0049 `rustls-webpki 0.102` via serenity 0.12
+            #   (tokio-tungstenite 0.21); fixes are only in rustls 0.23 and
+            #   arrive when serenity is upgraded.
+            # - RUSTSEC-2026-0387 `crypto-bigint`, RUSTSEC-2026-0620
+            #   `curve25519-dalek`, RUSTSEC-2026-0209/0211/0124/0331/0330/
+            #   0212/0207/0208 `libcrux-*` via songbird -> davey (Discord voice
+            #   E2EE); no fixed davey/songbird release yet.
+            audit_ignores: >-
+              --ignore RUSTSEC-2024-0436
+              --ignore RUSTSEC-2025-0044
+              --ignore RUSTSEC-2026-0293
+              --ignore RUSTSEC-2026-0346
+              --ignore RUSTSEC-2026-0349
+              --ignore RUSTSEC-2026-0104
+              --ignore RUSTSEC-2026-0099
+              --ignore RUSTSEC-2026-0098
+              --ignore RUSTSEC-2026-0382
+              --ignore RUSTSEC-2026-0049
+              --ignore RUSTSEC-2026-0387
+              --ignore RUSTSEC-2026-0620
+              --ignore RUSTSEC-2026-0209
+              --ignore RUSTSEC-2026-0211
+              --ignore RUSTSEC-2026-0124
+              --ignore RUSTSEC-2026-0331
+              --ignore RUSTSEC-2026-0330
+              --ignore RUSTSEC-2026-0212
+              --ignore RUSTSEC-2026-0207
+              --ignore RUSTSEC-2026-0208
+          - crate: telegram-bot
+            dir: telegram-bot
+            # RUSTSEC-2025-0044 via minimp3 (no newer release); RUSTSEC-2024-0436
+            # unmaintained build-time macro.
+            audit_ignores: >-
+              --ignore RUSTSEC-2024-0436
+              --ignore RUSTSEC-2025-0044
     steps:
-      - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2.0.0
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          ignore: RUSTSEC-2024-0436
+          workspaces: ${{ matrix.dir }} -> target
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Run cargo audit
+        working-directory: ${{ matrix.dir }}
+        run: cargo audit ${{ matrix.audit_ignores }}
