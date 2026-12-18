@@ -94,8 +94,9 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
     // Share the state with the slash commands via OnceLock so /enable and
     // /disable can flip the flag the loop reads.
     set_shared_state(state.clone());
+    let (min_secs, max_secs) = lang::eavesdrop_secs_range();
     log::info!("voice_eavesdrop: loop starting (min={}s, max={}s, initially {})",
-        lang::config_min_secs(), lang::config_max_secs(),
+        min_secs, max_secs,
         if initial { "enabled" } else { "disabled" });
 
     loop {
@@ -110,7 +111,8 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
             let mut state = state.write().await;
             if state.next_eavesdrop_secs.is_none() {
                 let mut rng = rand::thread_rng();
-                let secs = rng.gen_range(lang::config_min_secs()..=lang::config_max_secs());
+                let (min_secs, max_secs) = lang::eavesdrop_secs_range();
+                let secs = rng.gen_range(min_secs..=max_secs);
                 state.next_eavesdrop_secs = Some(secs);
                 log::debug!("voice_eavesdrop: scheduled in {} seconds", secs);
             }
@@ -198,7 +200,8 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
             {
                 let mut state = state.write().await;
                 let mut rng = rand::thread_rng();
-                let secs = rng.gen_range(lang::config_min_secs()..=lang::config_max_secs());
+                let (min_secs, max_secs) = lang::eavesdrop_secs_range();
+                let secs = rng.gen_range(min_secs..=max_secs);
                 state.next_eavesdrop_secs = Some(secs);
             }
 

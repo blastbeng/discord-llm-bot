@@ -472,16 +472,66 @@ pub fn config_enabled() -> bool {
         .to_lowercase() == "true"
 }
 
-pub fn config_min_secs() -> u64 {
-    std::env::var("VOICE_EAVESDROP_MIN_SECS")
+const EAVESDROP_DEFAULT_MIN_SECS: u64 = 300;
+const EAVESDROP_DEFAULT_MAX_SECS: u64 = 1200;
+const EAVESDROP_HARD_MAX_SECS: u64 = 24 * 60 * 60;
+
+fn eavesdrop_env_secs(name: &str, default: u64) -> u64 {
+    std::env::var(name)
         .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(300)
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default)
 }
 
-pub fn config_max_secs() -> u64 {
-    std::env::var("VOICE_EAVESDROP_MAX_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1200)
+/// Clamp and order the eavesdrop delay bounds so the scheduler range is
+/// always valid: `1 <= min <= max <= 24h`.
+fn normalize_eavesdrop_secs_range(min: u64, max: u64) -> (u64, u64) {
+    let min = min.clamp(1, EAVESDROP_HARD_MAX_SECS);
+    let max = max.clamp(1, EAVESDROP_HARD_MAX_SECS);
+    if min > max {
+        (max, min)
+    } else {
+        (min, max)
+    }
+}
+
+/// Validated eavesdrop delay range (min_secs, max_secs) read from the
+/// environment. Invalid values never reach `rand::gen_range` unchecked.
+pub fn eavesdrop_secs_range() -> (u64, u64) {
+    let raw_min = eavesdrop_env_secs("VOICE_EAVESDROP_MIN_SECS", EAVESDROP_DEFAULT_MIN_SECS);
+    let raw_max = eavesdrop_env_secs("VOICE_EAVESDROP_MAX_SECS", EAVESDROP_DEFAULT_MAX_SECS);
+    let range = normalize_eavesdrop_secs_range(raw_min, raw_max);
+    if (raw_min, raw_max) != range {
+        log::warn!(
+            "VOICE_EAVESDROP_MIN_SECS={} / VOICE_EAVESDROP_MAX_SECS={} non validi: uso range {}..={} secondi",
+            raw_min, raw_max, range.0, range.1
+        );
+    }
+    range
+}
+
+#[cfg(test)]
+mod eavesdrop_range_tests {
+    use super::normalize_eavesdrop_secs_range;
+
+    #[test]
+    fn swaps_inverted_bounds() {
+        assert_eq!(normalize_eavesdrop_secs_range(1200, 300), (300, 1200));
+        assert_eq!(normalize_eavesdrop_secs_range(3600, 600), (600, 3600));
+    }
+
+    #[test]
+    fn clamps_zero_and_caps_at_24h() {
+        assert_eq!(normalize_eavesdrop_secs_range(0, 0), (1, 1));
+        let (min, max) = normalize_eavesdrop_secs_range(0, u64::MAX);
+        assert_eq!(min, 1);
+        assert_eq!(max, 86_400);
+        assert!(min <= max);
+    }
+
+    #[test]
+    fn keeps_valid_bounds() {
+        assert_eq!(normalize_eavesdrop_secs_range(300, 1200), (300, 1200));
+        assert_eq!(normalize_eavesdrop_secs_range(500, 500), (500, 500));
+    }
 }
