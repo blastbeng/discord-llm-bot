@@ -215,44 +215,41 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
             // ── Voice receive: record what people are saying ──
             // The bot must be in the target channel BEFORE recording — being
             // in the channel is what makes Discord deliver that channel's
-            // audio to us. Move first if needed (same logic as playback).
-            if let Some(current) = auto_join::current_bot_channel(&ctx, guild_id).await {
-                if current != channel_id {
-                    log::info!("voice_eavesdrop: moving bot from channel {} to {} for recording", current, channel_id);
-                    if let Err(e) = auto_join::switch_to(&ctx, guild_id, current, channel_id).await {
-                        log::warn!("voice_eavesdrop: failed to move to channel {}: {}", channel_id, e);
-                    }
-                }
+            // audio to us. Join/switch first if needed, but never abandon a
+            // channel that still has humans in it.
+            if !auto_join::ensure_bot_in_channel(&ctx, guild_id, channel_id).await {
+                log::warn!(
+                    "voice_eavesdrop: bot not connected to target channel {} (busy or join failed), skipping cycle",
+                    channel_id
+                );
+                continue;
             }
 
             // Record a snippet of speech from everyone in the channel (the
             // most-talkative user is picked below). Songbird only delivers
             // remote voice, so the bot's own playback never leaks in.
-            let recording = if let Some(manager) = songbird::get(&ctx).await {
-                if let Some(handler_lock) = manager.get(guild_id) {
-                    let sinks = crate::voice_capture::record_user_speech(
-                        &handler_lock,
-                        guild_id.get(),
-                        crate::voice_capture::EAVESDROP_SPEECH_SECS,
-                        crate::voice_capture::EAVESDROP_MAX_SECS,
-                    )
-                    .await;
-                    if sinks.is_empty() {
-                        log::info!("voice_eavesdrop: nobody spoke during the recording window");
-                    }
-                    Some(sinks)
-                } else {
-                    log::info!("voice_eavesdrop: bot not connected in guild {}, skipping audio capture", guild_id);
-                    None
-                }
-            } else {
-                None
+            let Some(manager) = songbird::get(&ctx).await else {
+                log::warn!("voice_eavesdrop: songbird not initialized, skipping cycle");
+                continue;
             };
+            let Some(handler_lock) = manager.get(guild_id) else {
+                log::warn!("voice_eavesdrop: bot not connected in guild {}, skipping cycle", guild_id);
+                continue;
+            };
+            let recording = crate::voice_capture::record_user_speech(
+                &handler_lock,
+                guild_id.get(),
+                crate::voice_capture::EAVESDROP_SPEECH_SECS,
+                crate::voice_capture::EAVESDROP_MAX_SECS,
+            )
+            .await;
+            if recording.is_empty() {
+                log::info!("voice_eavesdrop: nobody spoke during the recording window");
+            }
 
             // Pick the most-talkative captured user; fall back to the channel
             // scan username if SSRC mapping couldn't resolve anyone.
             let (recorded_user_id, samples) = recording
-                .unwrap_or_default()
                 .into_iter()
                 .max_by_key(|(_, s)| s.len())
                 .map(|(id, s)| (Some(id), s))

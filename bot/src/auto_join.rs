@@ -463,6 +463,82 @@ async fn join_channel(
     }
 }
 
+/// Action to take before recording in `target`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BotChannelAction {
+    AlreadyThere,
+    Join,
+    Switch,
+    SkipBusy,
+}
+
+/// Pure policy for bringing the bot into a target channel without ever
+/// abandoning humans already in the bot's current channel.
+fn plan_channel_action(
+    current: Option<serenity::ChannelId>,
+    target: serenity::ChannelId,
+    humans_in_current: usize,
+) -> BotChannelAction {
+    match current {
+        Some(c) if c == target => BotChannelAction::AlreadyThere,
+        Some(_) if humans_in_current > 0 => BotChannelAction::SkipBusy,
+        Some(_) => BotChannelAction::Switch,
+        None => BotChannelAction::Join,
+    }
+}
+
+/// Ensure the bot is connected to `target` for eavesdrop, following the same
+/// "never abandon humans" policy as auto-join: switch only when the bot is
+/// alone in its current channel or disconnected. Returns `true` only when the
+/// bot is confirmed connected to `target`.
+pub async fn ensure_bot_in_channel(
+    ctx: &serenity::Context,
+    guild_id: serenity::GuildId,
+    target: serenity::ChannelId,
+) -> bool {
+    let current = current_bot_channel(ctx, guild_id).await;
+    let humans = match current {
+        Some(c) if c != target => count_humans(ctx, guild_id, c),
+        _ => 0,
+    };
+    match plan_channel_action(current, target, humans) {
+        BotChannelAction::AlreadyThere => true,
+        BotChannelAction::SkipBusy => {
+            log::info!(
+                "auto_join: bot with {} human(s) in channel {}, not moving to {}",
+                humans,
+                current.map(|c| c.get()).unwrap_or_default(),
+                target
+            );
+            false
+        }
+        BotChannelAction::Switch => {
+            let Some(current) = current else { return false };
+            if !has_permission(ctx, guild_id, target).await {
+                log::warn!("auto_join: no connect/speak permission in channel {}", target);
+                return false;
+            }
+            log::info!("auto_join: bot alone, switching from {} to {}", current, target);
+            match switch_to(ctx, guild_id, current, target).await {
+                Ok(()) => current_bot_channel(ctx, guild_id).await == Some(target),
+                Err(e) => {
+                    log::warn!("auto_join: switch to {} failed: {}", target, e);
+                    false
+                }
+            }
+        }
+        BotChannelAction::Join => {
+            if !has_permission(ctx, guild_id, target).await {
+                log::warn!("auto_join: no connect/speak permission in channel {}", target);
+                return false;
+            }
+            log::info!("auto_join: bot disconnected, joining {} on demand", target);
+            join_channel(ctx, guild_id, target).await;
+            current_bot_channel(ctx, guild_id).await == Some(target)
+        }
+    }
+}
+
 /// Leave the current channel and join a new one.
 pub async fn switch_to(
     ctx: &serenity::Context,
@@ -893,5 +969,37 @@ async fn handle_temp_voice_update_inner(
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod channel_action_tests {
+    use super::{plan_channel_action, BotChannelAction};
+    use serenity::ChannelId;
+
+    #[test]
+    fn stays_when_already_in_target() {
+        let ch = ChannelId::new(10);
+        assert_eq!(plan_channel_action(Some(ch), ch, 3), BotChannelAction::AlreadyThere);
+    }
+
+    #[test]
+    fn skips_when_current_channel_has_humans() {
+        let current = ChannelId::new(10);
+        let target = ChannelId::new(20);
+        assert_eq!(plan_channel_action(Some(current), target, 1), BotChannelAction::SkipBusy);
+    }
+
+    #[test]
+    fn switches_when_bot_is_alone() {
+        let current = ChannelId::new(10);
+        let target = ChannelId::new(20);
+        assert_eq!(plan_channel_action(Some(current), target, 0), BotChannelAction::Switch);
+    }
+
+    #[test]
+    fn joins_when_bot_disconnected() {
+        let target = ChannelId::new(20);
+        assert_eq!(plan_channel_action(None, target, 0), BotChannelAction::Join);
     }
 }
