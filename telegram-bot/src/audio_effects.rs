@@ -815,9 +815,9 @@ pub const RANDOM_EFFECT_POOL: &[&str] = &["none", "chipmunk", "demon", "woman"];
 /// effect (/random, eavesdrop, welcome, goodbye, here-i-am) behaves
 /// identically.
 pub fn random_effect() -> &'static str {
-    use rand::seq::SliceRandom;
+    use rand::seq::IndexedRandom;
     RANDOM_EFFECT_POOL
-        .choose(&mut rand::thread_rng())
+        .choose(&mut rand::rng())
         .unwrap_or(&"none")
 }
 
