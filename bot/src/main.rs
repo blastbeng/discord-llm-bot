@@ -3984,14 +3984,24 @@ fn playback_title(path: &str) -> String {
         .to_string()
 }
 
+/// Truncate a string to at most `max` characters, adding an ellipsis when cut.
+fn clip_label(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 /// Human-readable label for a queued track using the stored metadata.
 fn track_label(track: &songbird::tracks::TrackHandle) -> String {
     match track_meta(track) {
         Some(meta) if !meta.title.is_empty() => {
             if meta.artist.is_empty() {
-                meta.title
+                clip_label(&meta.title, 120)
             } else {
-                format!("{} — {}", meta.title, meta.artist)
+                format!("{} — {}", clip_label(&meta.title, 100), clip_label(&meta.artist, 40))
             }
         }
         _ => "Audio".to_string(),
@@ -4144,8 +4154,16 @@ async fn nowplaying(ctx: Context<'_>) -> Result<(), Error> {
         return Ok(());
     };
     let meta = track_meta(&track).unwrap_or_default();
-    let title = if meta.title.is_empty() { "Audio".to_string() } else { meta.title };
-    let artist = if meta.artist.is_empty() { "Sconosciuto".to_string() } else { meta.artist };
+    let title = if meta.title.is_empty() {
+        "Audio".to_string()
+    } else {
+        clip_label(&meta.title, 200)
+    };
+    let artist = if meta.artist.is_empty() {
+        "Sconosciuto".to_string()
+    } else {
+        clip_label(&meta.artist, 100)
+    };
     let info = track.get_info().await.ok();
     let position = info.as_ref().map(|i| format_duration(i.position)).unwrap_or_else(|| "00:00".to_string());
     let state = match info.as_ref().map(|i| &i.playing) {
@@ -4327,7 +4345,7 @@ async fn download_audio_url(
 }
 
 /// Play a direct audio file URL (mp3, ogg, wav, flac).
-#[poise::command(slash_command, user_cooldown = 5)]
+#[poise::command(slash_command, rename = "play", user_cooldown = 5)]
 async fn play_url(
     ctx: Context<'_>,
     #[description = "URL diretto di un file audio (mp3, ogg, wav, flac)"] url: String,
@@ -5712,5 +5730,11 @@ mod tests {
     fn duration_formatting() {
         assert_eq!(format_duration(std::time::Duration::from_secs(65)), "01:05");
         assert_eq!(format_duration(std::time::Duration::from_secs(0)), "00:00");
+    }
+
+    #[test]
+    fn clip_label_truncates_with_ellipsis() {
+        assert_eq!(clip_label("hello", 10), "hello");
+        assert_eq!(clip_label("hello world", 6), "hello…");
     }
 }
