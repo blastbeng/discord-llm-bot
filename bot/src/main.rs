@@ -2276,14 +2276,31 @@ async fn deletevoice(
     Ok(())
 }
 
-/// Hidden live voice-clone command, visible only to the server owner.
+/// Single authorization rule for `/clone`: the Discord guild owner or the
+/// configured `ADMIN_ID`. No application-owner gate is layered on top, so the
+/// documented "server owner" policy is the only one enforced.
+fn is_clone_owner(
+    author_id: serenity::UserId,
+    guild_owner_id: serenity::UserId,
+    configured_admin: Option<u64>,
+) -> bool {
+    author_id == guild_owner_id || configured_admin == Some(author_id.get())
+}
+
+/// Owner-only live voice-clone command.
 ///
 /// Records the target user (who must be in the bot's voice channel) via
 /// songbird's voice-receive until enough speech is captured, then forwards the
-/// sample to fish.audio. Overwrites an existing voice of the same
-/// name. Hidden from command listing (`hide_in_help`) but still a real slash
-/// command.
-#[poise::command(slash_command, owners_only, user_cooldown = 10, hide_in_help)]
+/// sample to fish.audio. Overwrites an existing voice of the same name.
+/// Hidden from `/help` (`hide_in_help`) and from the Discord picker for
+/// non-administrators (`default_member_permissions`); the body enforces the
+/// single owner rule from [`is_clone_owner`].
+#[poise::command(
+    slash_command,
+    user_cooldown = 10,
+    hide_in_help,
+    default_member_permissions = "ADMINISTRATOR"
+)]
 async fn clone(
     ctx: Context<'_>,
     #[description = "L'utente da registrare"] user: serenity::UserId,
@@ -2297,18 +2314,15 @@ async fn clone(
         return Ok(());
     }
 
-    // Gate hard to the server owner: the bot's ADMIN_ID (the conventional
-    // "server owner" for this bot's admin commands) or the actual Discord
-    // guild owner. This is a consent-sensitive feature — never allow anyone
-    // else. poise's owners_only attr additionally restricts to the
-    // application owner.
-    let admin_id = env::var("ADMIN_ID").unwrap_or_default();
     // The CacheRef from ctx.guild() is !Send — extract what we need in this
     // scope and drop the guard before further awaits.
+    let configured_admin = env::var("ADMIN_ID")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok());
     let (is_owner, target_channel): (bool, Option<u64>) = {
         let guild = ctx.guild().ok_or(ctx.data().lang.guild_not_found.as_str())?;
         let tc = guild.voice_states.get(&user).and_then(|vs| vs.channel_id).map(|c| c.get());
-        let owner = ctx.author().id.to_string() == admin_id || ctx.author().id == guild.owner_id;
+        let owner = is_clone_owner(ctx.author().id, guild.owner_id, configured_admin);
         (owner, tc)
     };
     if !is_owner {
@@ -5280,9 +5294,10 @@ async fn main() {
 
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
-            // NOTE: clone() is intentionally NOT in this list — it is registered
-            // per-guild only (see guild command sync below) so it never shows
-            // up in the global command list.
+            // All commands (including /clone) are synced per-guild only by the
+            // CacheReady/GuildCreate handlers below; none are registered
+            // globally. /clone carries default_member_permissions=ADMINISTRATOR
+            // and its own single owner gate (is_clone_owner).
             commands: vec![join(), leave(), stop(), speak(), random(), ask(), translate(), volume(), audio(), soundboard(), restart(), rename(), avatar(), help(), stats(), joke(), disable(), enable(), createvoice(), myvoices(), deletevoice(), clone(), nickname(), rename_user(), move_user(), move_user_menu(), disconnect_user(), disconnect_user_menu(), allow(), deny(), access_list(), eavesdrop(), queue(), skip(), pause(), resume(), nowplaying(), play_url(), userinfo(), serverinfo(), reset_chat(), settings()],
             command_check: Some(|ctx| Box::pin(command_check(ctx))),
             pre_command: |ctx| {
@@ -6244,5 +6259,16 @@ mod tests {
         assert_eq!(decide_voice_connect(Some(1), 2, false, false), Connect);
         // Member in another channel and bot playing: busy, never interrupt.
         assert_eq!(decide_voice_connect(Some(1), 2, true, false), Busy);
+    }
+
+    #[test]
+    fn clone_owner_gate_uses_single_server_owner_rule() {
+        let owner = serenity::UserId::new(10);
+        let admin = serenity::UserId::new(20);
+        let regular = serenity::UserId::new(30);
+        assert!(is_clone_owner(owner, owner, None));
+        assert!(is_clone_owner(admin, owner, Some(admin.get())));
+        assert!(!is_clone_owner(regular, owner, Some(admin.get())));
+        assert!(!is_clone_owner(regular, owner, None));
     }
 }

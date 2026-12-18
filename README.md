@@ -165,7 +165,7 @@ Repository secrets needed by the workflow: `DOCKERHUB_USERNAME` and
 | `/createvoice`, `/myvoices`, `/deletevoice` | Voice cloning (see below) |
 | `/enable`, `/disable` | Toggle voice eavesdropping at runtime |
 | `/restart`, `/rename`, `/avatar` | Admin only, home guild only |
-| `/clone @user <name>` | Hidden owner-only command: record a user live and clone their voice |
+| `/clone @user <name>` | Owner-only command (server owner or `ADMIN_ID`; hidden from non-admins in Discord): record a user live and clone their voice |
 
 Every audio command accepts `effect=none|chipmunk|demon|woman|random` and an
 optional voice; `random` picks a real effect (or none) uniformly.
