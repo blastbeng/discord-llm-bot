@@ -3032,6 +3032,348 @@ async fn rename(
     Ok(())
 }
 
+/// Modal opened by the "Rinomina utente" user context-menu command.
+#[derive(Debug, poise::Modal)]
+#[name = "Rinomina utente"]
+struct RenameUserModal {
+    #[name = "Nuovo nickname"]
+    #[placeholder = "Lascia vuoto per rimuovere il nickname (max 32 caratteri)"]
+    #[max_length = 32]
+    nickname: Option<String>,
+}
+
+/// Map a Discord API error from a member action to a user-friendly language string.
+fn member_action_error(lang: &lang::Lang, error: &serenity::Error) -> String {
+    let raw = error.to_string();
+    let lower = raw.to_lowercase();
+    if lower.contains("missing permissions") || lower.contains("50013") {
+        lang.member_missing_permissions.clone()
+    } else if lower.contains("unknown member") || lower.contains("10007") {
+        lang.member_not_found.clone()
+    } else if lower.contains("not connected") || lower.contains("not in a voice channel") {
+        lang.member_not_in_voice.clone()
+    } else {
+        lang.member_action_failed.replace("{}", &raw)
+    }
+}
+
+/// Rename a guild member. An empty/whitespace nickname resets it.
+async fn apply_member_nickname(
+    http: &serenity::Http,
+    lang: &lang::Lang,
+    guild_id: serenity::GuildId,
+    target_id: serenity::UserId,
+    nickname: Option<&str>,
+) -> String {
+    let trimmed = nickname.unwrap_or("").trim();
+    if trimmed.chars().count() > 32 {
+        return lang.member_nickname_too_long.clone();
+    }
+
+    if let Err(e) = guild_id.member(http, target_id).await {
+        log::warn!("nickname: member {} lookup failed in guild {}: {}", target_id, guild_id, e);
+        return lang.member_not_found.clone();
+    }
+
+    let edit = serenity::builder::EditMember::new().nickname(trimmed);
+    match http.edit_member(guild_id, target_id, &edit, Some("Member nickname change")).await {
+        Ok(_) => {
+            if trimmed.is_empty() {
+                lang.member_nickname_reset.replacen("{}", &target_id.mention().to_string(), 1)
+            } else {
+                lang.member_nickname_changed
+                    .replacen("{}", &target_id.mention().to_string(), 1)
+                    .replacen("{}", trimmed, 1)
+            }
+        }
+        Err(e) => {
+            log::error!("nickname: failed to rename {} in guild {}: {}", target_id, guild_id, e);
+            member_action_error(lang, &e)
+        }
+    }
+}
+
+/// Move a member connected to a voice channel to another voice channel.
+async fn move_member_to_voice(
+    cache: &serenity::Cache,
+    http: &serenity::Http,
+    lang: &lang::Lang,
+    guild_id: serenity::GuildId,
+    target_id: serenity::UserId,
+    channel_id: serenity::ChannelId,
+) -> String {
+    let (current_channel, destination_name) = {
+        let Some(guild) = cache.guild(guild_id) else {
+            return lang.guild_not_found.clone();
+        };
+        let current = guild.voice_states.get(&target_id).and_then(|vs| vs.channel_id);
+        let destination = guild
+            .channels
+            .get(&channel_id)
+            .filter(|channel| channel.kind == serenity::ChannelType::Voice)
+            .map(|channel| channel.name.clone());
+        (current, destination)
+    };
+
+    let Some(current_channel) = current_channel else {
+        return lang.member_not_in_voice.clone();
+    };
+    let Some(destination_name) = destination_name else {
+        return lang.member_invalid_voice_channel.clone();
+    };
+    if current_channel == channel_id {
+        return lang.member_already_in_channel.clone();
+    }
+
+    let edit = serenity::builder::EditMember::new().voice_channel(channel_id);
+    match http.edit_member(guild_id, target_id, &edit, Some("Member voice move")).await {
+        Ok(_) => {
+            log::info!("move: moved {} to channel {} in guild {}", target_id, channel_id, guild_id);
+            lang.member_moved
+                .replacen("{}", &target_id.mention().to_string(), 1)
+                .replacen("{}", &destination_name, 1)
+        }
+        Err(e) => {
+            log::error!("move: failed to move {} to channel {} in guild {}: {}", target_id, channel_id, guild_id, e);
+            member_action_error(lang, &e)
+        }
+    }
+}
+
+/// Rename any guild member via slash command.
+#[poise::command(slash_command, user_cooldown = 2)]
+async fn nickname(
+    ctx: Context<'_>,
+    #[description = "Utente da rinominare"] user: serenity::User,
+    #[description = "Nuovo nickname (vuoto per rimuoverlo)"]
+    #[rename = "nickname"]
+    #[max_length = 32]
+    new_nickname: Option<String>,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        return Ok(());
+    };
+    log::info!(
+        "[GUILDID : {}] nickname command invoked by user {} on {}: {:?}",
+        guild_id, ctx.author().id, user.id, new_nickname
+    );
+    let message = apply_member_nickname(
+        ctx.http(),
+        &ctx.data().lang,
+        guild_id,
+        user.id,
+        new_nickname.as_deref(),
+    ).await;
+    ctx.send(poise::CreateReply::default().content(message).ephemeral(true)).await?;
+    Ok(())
+}
+
+/// Rename any guild member via user context menu (opens a modal).
+#[poise::command(context_menu_command = "Rinomina utente", user_cooldown = 2)]
+async fn rename_user(
+    ctx: poise::ApplicationContext<'_, Data, Error>,
+    user: serenity::User,
+) -> Result<(), Error> {
+    use poise::Modal as _;
+
+    let Some(guild_id) = ctx.guild_id() else {
+        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+    let member = match guild_id.member(ctx.http(), user.id).await {
+        Ok(member) => member,
+        Err(e) => {
+            log::warn!("rename_user: member {} lookup failed in guild {}: {}", user.id, guild_id, e);
+            ctx.send(poise::CreateReply::default().content(&lang.member_not_found).ephemeral(true)).await?;
+            return Ok(());
+        }
+    };
+    let current = member.nick.unwrap_or_else(|| user.name.clone());
+    let defaults = RenameUserModal { nickname: Some(current) };
+    let Some(modal) = RenameUserModal::execute_with_defaults(ctx, defaults).await? else {
+        return Ok(());
+    };
+    let message = apply_member_nickname(
+        ctx.http(),
+        lang,
+        guild_id,
+        user.id,
+        modal.nickname.as_deref(),
+    ).await;
+    ctx.send(poise::CreateReply::default().content(message).ephemeral(true)).await?;
+    Ok(())
+}
+
+/// Move a member connected to voice to another voice channel via slash command.
+#[poise::command(slash_command, rename = "move", user_cooldown = 2)]
+async fn move_user(
+    ctx: Context<'_>,
+    #[description = "Utente da spostare"] user: serenity::User,
+    #[description = "Canale vocale di destinazione"]
+    #[channel_types("Voice")]
+    channel: serenity::GuildChannel,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        return Ok(());
+    };
+    log::info!(
+        "[GUILDID : {}] move command invoked by user {} on {} -> {}",
+        guild_id, ctx.author().id, user.id, channel.id
+    );
+    let message = move_member_to_voice(
+        ctx.cache(),
+        ctx.http(),
+        &ctx.data().lang,
+        guild_id,
+        user.id,
+        channel.id,
+    ).await;
+    ctx.send(poise::CreateReply::default().content(message).ephemeral(true)).await?;
+    Ok(())
+}
+
+/// Move a member connected to voice via user context menu (shows a channel picker).
+#[poise::command(context_menu_command = "Sposta utente", user_cooldown = 2)]
+async fn move_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+
+    let state = {
+        ctx.cache().guild(guild_id).map(|guild| {
+            let in_voice = guild
+                .voice_states
+                .get(&user.id)
+                .and_then(|vs| vs.channel_id)
+                .is_some();
+            let has_voice_channels = guild
+                .channels
+                .values()
+                .any(|channel| channel.kind == serenity::ChannelType::Voice);
+            (in_voice, has_voice_channels)
+        })
+    };
+    let Some((in_voice, has_voice_channels)) = state else {
+        ctx.send(poise::CreateReply::default().content(&lang.guild_not_found).ephemeral(true)).await?;
+        return Ok(());
+    };
+    if !in_voice {
+        ctx.send(poise::CreateReply::default().content(&lang.member_not_in_voice).ephemeral(true)).await?;
+        return Ok(());
+    }
+    if !has_voice_channels {
+        ctx.send(poise::CreateReply::default().content(&lang.member_no_voice_channels).ephemeral(true)).await?;
+        return Ok(());
+    }
+
+    let select = serenity::CreateSelectMenu::new(
+        format!("move_user:{}", user.id),
+        serenity::CreateSelectMenuKind::Channel {
+            channel_types: Some(vec![serenity::ChannelType::Voice]),
+            default_channels: None,
+        },
+    )
+    .placeholder(lang.member_move_select_placeholder.as_str());
+    let components = vec![serenity::CreateActionRow::SelectMenu(select)];
+    let content = lang
+        .member_move_select_channel
+        .replacen("{}", &user.mention().to_string(), 1);
+    ctx.send(
+        poise::CreateReply::default()
+            .content(content)
+            .components(components)
+            .ephemeral(true),
+    ).await?;
+    Ok(())
+}
+
+/// Disconnect a member from their voice channel.
+async fn disconnect_member_from_voice(
+    cache: &serenity::Cache,
+    http: &serenity::Http,
+    lang: &lang::Lang,
+    guild_id: serenity::GuildId,
+    target_id: serenity::UserId,
+) -> String {
+    let in_voice = {
+        let Some(guild) = cache.guild(guild_id) else {
+            return lang.guild_not_found.clone();
+        };
+        guild
+            .voice_states
+            .get(&target_id)
+            .and_then(|vs| vs.channel_id)
+            .is_some()
+    };
+    if !in_voice {
+        return lang.member_not_in_voice.clone();
+    }
+
+    let edit = serenity::builder::EditMember::new().disconnect_member();
+    match http.edit_member(guild_id, target_id, &edit, Some("Member voice disconnect")).await {
+        Ok(_) => {
+            log::info!("disconnect: disconnected {} from voice in guild {}", target_id, guild_id);
+            lang.member_disconnected.replacen("{}", &target_id.mention().to_string(), 1)
+        }
+        Err(e) => {
+            log::error!("disconnect: failed to disconnect {} in guild {}: {}", target_id, guild_id, e);
+            member_action_error(lang, &e)
+        }
+    }
+}
+
+/// Disconnect any guild member from voice via slash command.
+#[poise::command(slash_command, rename = "disconnect", user_cooldown = 2)]
+async fn disconnect_user(
+    ctx: Context<'_>,
+    #[description = "Utente da disconnettere"] user: serenity::User,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        return Ok(());
+    };
+    log::info!(
+        "[GUILDID : {}] disconnect command invoked by user {} on {}",
+        guild_id, ctx.author().id, user.id
+    );
+    let message = disconnect_member_from_voice(
+        ctx.cache(),
+        ctx.http(),
+        &ctx.data().lang,
+        guild_id,
+        user.id,
+    ).await;
+    ctx.send(poise::CreateReply::default().content(message).ephemeral(true)).await?;
+    Ok(())
+}
+
+/// Disconnect any guild member from voice via user context menu.
+#[poise::command(context_menu_command = "Disconnetti utente", user_cooldown = 2)]
+async fn disconnect_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        return Ok(());
+    };
+    log::info!(
+        "[GUILDID : {}] disconnect menu invoked by user {} on {}",
+        guild_id, ctx.author().id, user.id
+    );
+    let message = disconnect_member_from_voice(
+        ctx.cache(),
+        ctx.http(),
+        &ctx.data().lang,
+        guild_id,
+        user.id,
+    ).await;
+    ctx.send(poise::CreateReply::default().content(message).ephemeral(true)).await?;
+    Ok(())
+}
+
 /// Change bot avatar.
 #[poise::command(slash_command, user_cooldown = 5)]
 async fn avatar(
@@ -3222,7 +3564,7 @@ async fn main() {
             // NOTE: clone() is intentionally NOT in this list — it is registered
             // per-guild only (see guild command sync below) so it never shows
             // up in the global command list.
-            commands: vec![join(), leave(), stop(), speak(), random(), ask(), translate(), volume(), audio(), soundboard(), restart(), rename(), avatar(), help(), stats(), joke(), disable(), enable(), createvoice(), myvoices(), deletevoice(), clone()],
+            commands: vec![join(), leave(), stop(), speak(), random(), ask(), translate(), volume(), audio(), soundboard(), restart(), rename(), avatar(), help(), stats(), joke(), disable(), enable(), createvoice(), myvoices(), deletevoice(), clone(), nickname(), rename_user(), move_user(), move_user_menu(), disconnect_user(), disconnect_user_menu()],
             pre_command: |ctx| {
                 Box::pin(async move {
                     let command_name = ctx.command().name.as_str();
@@ -3348,7 +3690,9 @@ async fn main() {
                                         .field("🎛️ /soundboard", &lang.help_soundboard_desc, false)
                                         .field("🎙️ /createvoice", &lang.help_createvoice_desc, false)
                                         .field("📋 /myvoices", &lang.help_myvoices_desc, false)
-                                        .field("🗑️ /deletevoice", &lang.help_deletevoice_desc, false),
+                                        .field("🗑️ /deletevoice", &lang.help_deletevoice_desc, false)
+                                        .field("↔️ /move", &lang.help_move_desc, false)
+                                        .field("🔌 /disconnect", &lang.help_disconnect_desc, false),
                                     "ai" => serenity::CreateEmbed::new()
                                         .title(&lang.help_title)
                                         .color(0x99AAB5)
@@ -3360,6 +3704,9 @@ async fn main() {
                                         .field("📊 /stats", &lang.help_stats_desc, false)
                                         .field("🔄 /restart", &lang.help_restart_desc, false)
                                         .field("✏️ /rename", &lang.help_rename_desc, false)
+                                        .field("🏷️ /nickname", &lang.help_nickname_desc, false)
+                                        .field("↔️ /move", &lang.help_move_desc, false)
+                                        .field("🔌 /disconnect", &lang.help_disconnect_desc, false)
                                         .field("🖼️ /avatar", &lang.help_avatar_desc, false)
                                         .field("🔇 /disable", &lang.eavesdrop_disabled_desc, false)
                                         .field("🔊 /enable", &lang.eavesdrop_enabled_desc, false),
@@ -3384,6 +3731,9 @@ async fn main() {
                                         .field("❓ /help", &lang.help_help_desc, false)
                                         .field("🔄 /restart", &lang.help_restart_desc, false)
                                         .field("✏️ /rename", &lang.help_rename_desc, false)
+                                        .field("🏷️ /nickname", &lang.help_nickname_desc, false)
+                                        .field("↔️ /move", &lang.help_move_desc, false)
+                                        .field("🔌 /disconnect", &lang.help_disconnect_desc, false)
                                         .field("🖼️ /avatar", &lang.help_avatar_desc, false)
                                         .field("🔇 /disable", &lang.eavesdrop_disabled_desc, false)
                                         .field("🔊 /enable", &lang.eavesdrop_enabled_desc, false),
@@ -3695,6 +4045,43 @@ async fn main() {
                                     }
                                     _ => {}
                                 }
+                            } else if let Some(target_id_str) = component.data.custom_id.strip_prefix("move_user:") {
+                                let Some(guild_id) = component.guild_id else { return Ok(()); };
+                                let Ok(target_id_u64) = target_id_str.parse::<u64>() else {
+                                    let _ = component.create_response(
+                                        ctx,
+                                        serenity::CreateInteractionResponse::Message(
+                                            serenity::CreateInteractionResponseMessage::new()
+                                                .content(&data.lang.discord_api_error)
+                                                .ephemeral(true),
+                                        ),
+                                    ).await;
+                                    return Ok(());
+                                };
+                                let target_id = serenity::UserId::new(target_id_u64);
+                                let destination = match &component.data.kind {
+                                    serenity::ComponentInteractionDataKind::ChannelSelect { values } => values.first().copied(),
+                                    _ => None,
+                                };
+                                let message = match destination {
+                                    Some(channel_id) => move_member_to_voice(
+                                        &ctx.cache,
+                                        &ctx.http,
+                                        &data.lang,
+                                        guild_id,
+                                        target_id,
+                                        channel_id,
+                                    ).await,
+                                    None => data.lang.member_invalid_voice_channel.clone(),
+                                };
+                                let _ = component.create_response(
+                                    ctx,
+                                    serenity::CreateInteractionResponse::UpdateMessage(
+                                        serenity::CreateInteractionResponseMessage::new()
+                                            .content(message)
+                                            .components(Vec::new()),
+                                    ),
+                                ).await;
                             }
                     }
                     Ok(())
