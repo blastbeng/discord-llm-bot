@@ -75,7 +75,10 @@ pub async fn search(query: &str) -> Result<Vec<SoundItem>, String> {
         .collect();
     let titles: Vec<String> = title_re
         .captures_iter(&html)
-        .filter_map(|c| c.get(1).map(|m| decode_entities(m.as_str()).trim().to_string()))
+        .filter_map(|c| {
+            c.get(1)
+                .map(|m| decode_entities(m.as_str()).trim().to_string())
+        })
         .collect();
 
     // The two lists should be 1:1 per sound block; guard against a mismatch
@@ -90,7 +93,10 @@ pub async fn search(query: &str) -> Result<Vec<SoundItem>, String> {
         } else {
             format!("{}{}", BASE_URL, url)
         };
-        items.push(SoundItem { title, url: full_url });
+        items.push(SoundItem {
+            title,
+            url: full_url,
+        });
     }
 
     if items.is_empty() {
@@ -190,7 +196,10 @@ mod tests {
             user_id: 2,
             created_at: started,
         };
-        assert!(!session_expired(&session, started + std::time::Duration::from_secs(60)));
+        assert!(!session_expired(
+            &session,
+            started + std::time::Duration::from_secs(60)
+        ));
         assert!(session_expired(&session, started + SESSION_TTL));
     }
 }

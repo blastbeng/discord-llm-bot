@@ -19,21 +19,24 @@ pub async fn run_background_generator(pool: SqlitePool) {
     let voices = tts::AVAILABLE_VOICES;
 
     log::info!("Background generator started");
-    
+
     // Initialize database statistics tracking
     if let Ok(stats) = database::get_db_statistics(&pool).await {
         log::info!("Initial database state: {}", stats);
     }
-    
+
     loop {
         log::info!("Background generator: starting new cycle");
         let mut generated_count = 0;
         let mut failed_count = 0;
-        
+
         match database::select_sentences_for_generation(&pool).await {
             Ok(sentences) => {
-                log::debug!("Background generator: processing {} sentences", sentences.len());
-                
+                log::debug!(
+                    "Background generator: processing {} sentences",
+                    sentences.len()
+                );
+
                 'outer: for sentence in sentences {
                     // Google TTS rejects/fails on sentences longer than ~200
                     // chars; the same truncation used by /random, /ask, etc.
@@ -42,7 +45,7 @@ pub async fn run_background_generator(pool: SqlitePool) {
                         if generated_count >= 6 {
                             break 'outer;
                         }
-                        
+
                         let file_path = tts::get_file_path(voice, &tts_text);
                         if !tokio::fs::try_exists(&file_path).await.unwrap_or(false) {
                             log::info!(
@@ -50,8 +53,10 @@ pub async fn run_background_generator(pool: SqlitePool) {
                                 truncate_string(&tts_text, 50),
                                 voice
                             );
-                            
-                            match tts::get_or_generate_tts_with_effect(&tts_text, voice, "none").await {
+
+                            match tts::get_or_generate_tts_with_effect(&tts_text, voice, "none")
+                                .await
+                            {
                                 Ok(_) => {
                                     generated_count += 1;
                                 }
@@ -69,16 +74,23 @@ pub async fn run_background_generator(pool: SqlitePool) {
                             // Sleep a bit to avoid rate limiting and reduce API load
                             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                         } else {
-                            log::trace!("Background generator: Cache hit for {} with {}", voice, truncate_string(&sentence, 20));
+                            log::trace!(
+                                "Background generator: Cache hit for {} with {}",
+                                voice,
+                                truncate_string(&sentence, 20)
+                            );
                         }
                     }
                 }
             }
             Err(e) => {
-                log::error!("Background generator: Failed to fetch sentences from database: {}", e);
+                log::error!(
+                    "Background generator: Failed to fetch sentences from database: {}",
+                    e
+                );
             }
         }
-        
+
         // Log cycle statistics
         let status = if failed_count > 0 {
             format!(
@@ -86,14 +98,11 @@ pub async fn run_background_generator(pool: SqlitePool) {
                 generated_count, failed_count
             )
         } else {
-            format!(
-                "Generated {} files successfully",
-                generated_count
-            )
+            format!("Generated {} files successfully", generated_count)
         };
-        
+
         log::info!("Background generator: cycle complete - {}", status);
-        
+
         // Wait 5 minutes before checking the database again
         tokio::time::sleep(std::time::Duration::from_secs(300)).await;
     }

@@ -26,7 +26,11 @@ fn grants_demute(p: Permissions) -> bool {
 /// (observed live), so when that field is absent we compute effective
 /// permissions from the guild's role list, restricted to the member's roles.
 /// This extra API call only happens while the bot is actually muted.
-async fn member_has_demute_right(ctx: &Context, guild_id: serenity::model::id::GuildId, m: &Member) -> bool {
+async fn member_has_demute_right(
+    ctx: &Context,
+    guild_id: serenity::model::id::GuildId,
+    m: &Member,
+) -> bool {
     if let Some(p) = m.permissions {
         return grants_demute(p);
     }
@@ -42,7 +46,8 @@ async fn member_has_demute_right(ctx: &Context, guild_id: serenity::model::id::G
         Err(e) => {
             log::warn!(
                 "voice_mute: bot is server-muted in guild {} but role lookup failed: {}",
-                guild_id, e
+                guild_id,
+                e
             );
             false
         }
@@ -100,7 +105,8 @@ pub async fn ensure_bot_not_muted(ctx: &Context, guild_id: serenity::model::id::
             Err(e) => {
                 log::warn!(
                     "voice_mute: no cached voice state in guild {} and member lookup failed: {}",
-                    guild_id, e
+                    guild_id,
+                    e
                 );
                 return;
             }
@@ -150,8 +156,14 @@ pub async fn ensure_bot_not_muted(ctx: &Context, guild_id: serenity::model::id::
     // MUTE_MEMBERS/ADMINISTRATOR check above is exactly what this call requires.
     match ctx
         .http
-        .edit_member(guild_id, bot_user_id, &EditMember::default().mute(false), None)
-        .await {
+        .edit_member(
+            guild_id,
+            bot_user_id,
+            &EditMember::default().mute(false),
+            None,
+        )
+        .await
+    {
         Ok(_) => {
             log::info!(
                 "voice_mute: bot was server-muted in guild {}, self-demuted before playback",
@@ -159,7 +171,11 @@ pub async fn ensure_bot_not_muted(ctx: &Context, guild_id: serenity::model::id::
             );
         }
         Err(e) => {
-            log::warn!("voice_mute: failed to self-demute in guild {}: {}", guild_id, e);
+            log::warn!(
+                "voice_mute: failed to self-demute in guild {}: {}",
+                guild_id,
+                e
+            );
         }
     }
 }

@@ -26,8 +26,10 @@ jobs:
         include:
           - crate: discord-llm-bot
             dir: bot
+            toolchain: "1.89.0"
           - crate: telegram-bot
             dir: telegram-bot
+            toolchain: "1.96.0"
     steps:
       - uses: actions/checkout@v4
 
@@ -37,13 +39,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libssl-dev cmake make git binutils
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
-          components: clippy
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ${{ matrix.dir }} -> target
+
+      - name: Check formatting
+        working-directory: ${{ matrix.dir }}
+        run: cargo fmt --all -- --check
 
       - name: Run unit tests
         working-directory: ${{ matrix.dir }}
@@ -51,4 +58,15 @@ jobs:
 
       - name: Run clippy
         working-directory: ${{ matrix.dir }}
-        run: cargo clippy --all-targets --locked
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          ignore: RUSTSEC-2024-0436

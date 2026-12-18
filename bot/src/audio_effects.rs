@@ -1,7 +1,7 @@
+use minimp3::Decoder;
+use mp3lame_encoder::Builder;
 use std::io::Cursor;
 use thiserror::Error;
-use mp3lame_encoder::Builder;
-use minimp3::Decoder;
 
 #[derive(Debug, Error)]
 pub enum AudioEffectError {
@@ -28,11 +28,10 @@ pub async fn apply_effect_to_mp3(
 
     // Decode/resample off the async runtime: these are CPU-bound on long
     // clips and must not starve Discord gateway/heartbeat tasks.
-    let (samples, decoded_sample_rate, channels) = tokio::task::spawn_blocking(move || {
-        decode_mp3(&input_bytes)
-    })
-    .await
-    .map_err(blocking_err)??;
+    let (samples, decoded_sample_rate, channels) =
+        tokio::task::spawn_blocking(move || decode_mp3(&input_bytes))
+            .await
+            .map_err(blocking_err)??;
 
     // Resample if needed (Google TTS is typically 24kHz, music is 44.1/48kHz)
     let samples = if decoded_sample_rate != sample_rate {
@@ -51,14 +50,19 @@ pub async fn apply_effect_to_mp3(
         // control, measured MOS 4.73 vs 4.25 for the in-process DSP); on any
         // failure it falls back to the in-process tape+tilt DSP below.
         let effect_owned = effect.to_string();
-        tokio::task::spawn_blocking(move || apply_effect(samples, &effect_owned, sample_rate, channels))
+        tokio::task::spawn_blocking(move || {
+            apply_effect(samples, &effect_owned, sample_rate, channels)
+        })
     };
 
     let processed_samples = if effect == "woman" {
         match apply_woman_praat(samples.clone(), sample_rate, channels).await {
             Ok(s) => s,
             Err(e) => {
-                log::warn!("woman effect: praat conversion failed ({}); using in-process DSP fallback", e);
+                log::warn!(
+                    "woman effect: praat conversion failed ({}); using in-process DSP fallback",
+                    e
+                );
                 run_dsp(samples, effect).await.map_err(blocking_err)??
             }
         }
@@ -66,7 +70,10 @@ pub async fn apply_effect_to_mp3(
         match apply_demon_praat(samples.clone(), sample_rate, channels).await {
             Ok(s) => s,
             Err(e) => {
-                log::warn!("demon effect: praat conversion failed ({}); using in-process DSP fallback", e);
+                log::warn!(
+                    "demon effect: praat conversion failed ({}); using in-process DSP fallback",
+                    e
+                );
                 run_dsp(samples, effect).await.map_err(blocking_err)??
             }
         }
@@ -74,7 +81,10 @@ pub async fn apply_effect_to_mp3(
         match apply_chipmunk_praat(samples.clone(), sample_rate, channels).await {
             Ok(s) => s,
             Err(e) => {
-                log::warn!("chipmunk effect: praat conversion failed ({}); using in-process DSP fallback", e);
+                log::warn!(
+                    "chipmunk effect: praat conversion failed ({}); using in-process DSP fallback",
+                    e
+                );
                 run_dsp(samples, effect).await.map_err(blocking_err)??
             }
         }
@@ -118,28 +128,29 @@ fn decode_mp3(data: &[u8]) -> Result<(Vec<f32>, u32, u16), AudioEffectError> {
     let mut sample_rate = 0;
     let mut channels = 0;
 
-    loop {
-        match decoder.next_frame() {
-            Ok(frame) => {
-                sample_rate = frame.sample_rate as u32;
-                channels = frame.channels as u16;
-                for sample in frame.data {
-                    all_samples.push(sample as f32 / 32768.0);
-                }
-            }
-            Err(_) => break,
+    while let Ok(frame) = decoder.next_frame() {
+        sample_rate = frame.sample_rate as u32;
+        channels = frame.channels as u16;
+        for sample in frame.data {
+            all_samples.push(sample as f32 / 32768.0);
         }
     }
 
     if all_samples.is_empty() {
-        return Err(AudioEffectError::Mp3Decode("No audio data decoded".to_string()));
+        return Err(AudioEffectError::Mp3Decode(
+            "No audio data decoded".to_string(),
+        ));
     }
 
     Ok((all_samples, sample_rate, channels))
 }
 
 /// Encode f32 samples to MP3 bytes
-fn encode_mp3(samples: Vec<f32>, sample_rate: u32, channels: u16) -> Result<Vec<u8>, AudioEffectError> {
+fn encode_mp3(
+    samples: Vec<f32>,
+    sample_rate: u32,
+    channels: u16,
+) -> Result<Vec<u8>, AudioEffectError> {
     let mut encoder = Builder::new()
         .ok_or_else(|| AudioEffectError::Mp3Encode("Failed to initialize encoder".to_string()))?
         .with_num_channels(channels as u8)
@@ -164,27 +175,39 @@ fn encode_mp3(samples: Vec<f32>, sample_rate: u32, channels: u16) -> Result<Vec<
 
     if channels == 1 {
         let mono_pcm = mp3lame_encoder::MonoPcm(&pcm_samples);
-        let encoded = encoder.encode(mono_pcm, output.spare_capacity_mut())
+        let encoded = encoder
+            .encode(mono_pcm, output.spare_capacity_mut())
             .map_err(|e| AudioEffectError::Mp3Encode(format!("{:?}", e)))?;
-        unsafe { output.set_len(output.len().wrapping_add(encoded)); }
+        unsafe {
+            output.set_len(output.len().wrapping_add(encoded));
+        }
     } else {
         // The samples are interleaved stereo (L R L R ...). Split into separate
         // left and right buffers for the encoder.
         let mut left = Vec::with_capacity(pcm_samples.len() / 2);
         let mut right = Vec::with_capacity(pcm_samples.len() / 2);
-        for chunk in pcm_samples.chunks_exact(2) {
+        for chunk in pcm_samples.as_chunks::<2>().0 {
             left.push(chunk[0]);
             right.push(chunk[1]);
         }
-        let stereo_pcm = mp3lame_encoder::DualPcm { left: &left, right: &right };
-        let encoded = encoder.encode(stereo_pcm, output.spare_capacity_mut())
+        let stereo_pcm = mp3lame_encoder::DualPcm {
+            left: &left,
+            right: &right,
+        };
+        let encoded = encoder
+            .encode(stereo_pcm, output.spare_capacity_mut())
             .map_err(|e| AudioEffectError::Mp3Encode(format!("{:?}", e)))?;
-        unsafe { output.set_len(output.len().wrapping_add(encoded)); }
+        unsafe {
+            output.set_len(output.len().wrapping_add(encoded));
+        }
     }
 
-    let flushed = encoder.flush::<mp3lame_encoder::FlushNoGap>(output.spare_capacity_mut())
+    let flushed = encoder
+        .flush::<mp3lame_encoder::FlushNoGap>(output.spare_capacity_mut())
         .map_err(|e| AudioEffectError::Mp3Encode(format!("{:?}", e)))?;
-    unsafe { output.set_len(output.len().wrapping_add(flushed)); }
+    unsafe {
+        output.set_len(output.len().wrapping_add(flushed));
+    }
 
     Ok(output)
 }
@@ -222,9 +245,9 @@ fn resample_audio(samples: Vec<f32>, from_rate: u32, to_rate: u32, channels: u16
         for _pass in 0..3 {
             let mut state = vec![0.0f32; ch];
             for frame in padded.chunks_mut(ch) {
-                for c in 0..ch {
-                    state[c] += alpha * (frame[c] - state[c]);
-                    frame[c] = state[c];
+                for (c, s) in state.iter_mut().enumerate() {
+                    *s += alpha * (frame[c] - *s);
+                    frame[c] = *s;
                 }
             }
         }
@@ -375,6 +398,7 @@ fn time_stretch_wsola(samples: Vec<f32>, rate: f32, channels: u16) -> Vec<f32> {
 ///   2. WSOLA time-correction back to ~original duration (pitch-preserving)
 ///   3. M→F spectral tilt: cut ~35% of the male chest resonance below
 ///      ~250 Hz, re-add +10% air above 4 kHz (female brightness)
+///
 /// Measured: median F0 154.1 Hz, MOS 4.25 (raw Google = 4.95; +2.5 st tape
 /// without tilt = "not a woman" per user; +5..6 st = MOS 3.0-3.3; every
 /// pitch_shift-crate chain = 1.8-3.7; gated breath = noisiness collapse).
@@ -521,8 +545,14 @@ async fn apply_praat_conversion(
             return Err(format!(
                 "praat exited {}: stderr={} stdout={}",
                 output.status,
-                String::from_utf8_lossy(&output.stderr).chars().take(200).collect::<String>(),
-                String::from_utf8_lossy(&output.stdout).chars().take(200).collect::<String>()
+                String::from_utf8_lossy(&output.stderr)
+                    .chars()
+                    .take(200)
+                    .collect::<String>(),
+                String::from_utf8_lossy(&output.stdout)
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
             ));
         }
         let (out_samples, out_rate, out_channels) = read_wav_file(&out_path).await?;
@@ -577,9 +607,8 @@ async fn apply_woman_praat(
         rng ^= rng >> 12;
         rng ^= rng << 25;
         rng ^= rng >> 27;
-        let noise = ((rng.wrapping_mul(0x2545F4914F6CDD1D) >> 33) as i32 as f32
-            / 2147483648.0)
-            * 0.004;
+        let noise =
+            ((rng.wrapping_mul(0x2545F4914F6CDD1D) >> 33) as i32 as f32 / 2147483648.0) * 0.004;
         for c in 0..ch {
             let idx = i * ch + c;
             let x = out[idx];
@@ -642,11 +671,10 @@ async fn apply_demon_praat(
     let mut lp = vec![0.0f32; ch];
     let alpha = lp_alpha(2200.0, sr);
     let mut out = out;
-    for i in 0..(out.len() / ch) {
-        for c in 0..ch {
-            let idx = i * ch + c;
-            lp[c] += alpha * (out[idx] - lp[c]);
-            out[idx] = lp[c];
+    for frame in out.chunks_mut(ch) {
+        for (c, lp_val) in lp.iter_mut().enumerate() {
+            *lp_val += alpha * (frame[c] - *lp_val);
+            frame[c] = *lp_val;
         }
     }
     Ok(out)
@@ -672,7 +700,9 @@ async fn write_wav_file(
             hound::WavWriter::create(&path, spec).map_err(|e| format!("wav create: {e}"))?;
         for s in samples {
             let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-            writer.write_sample(v).map_err(|e| format!("wav write: {e}"))?;
+            writer
+                .write_sample(v)
+                .map_err(|e| format!("wav write: {e}"))?;
         }
         writer.finalize().map_err(|e| format!("wav finalize: {e}"))
     })
@@ -682,7 +712,9 @@ async fn write_wav_file(
 
 /// Read a 16-bit PCM WAV file back to interleaved f32 samples.
 async fn read_wav_file(path: &str) -> Result<(Vec<f32>, u32, u16), String> {
-    let data = tokio::fs::read(path).await.map_err(|e| format!("wav read: {e}"))?;
+    let data = tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("wav read: {e}"))?;
     tokio::task::spawn_blocking(move || {
         let cursor = std::io::Cursor::new(data);
         let mut reader = hound::WavReader::new(cursor).map_err(|e| format!("wav open: {e}"))?;
@@ -743,7 +775,10 @@ fn apply_effect(
         // (~118 Hz male): +4.5 st -> 153 Hz soft, +5.5 -> 163 Hz warm,
         // +6.5 -> 173 Hz bright. With the softness stack below this reads
         // as a young female TTS voice, not chipmunk.
-        _ => Err(AudioEffectError::EffectProcessing(format!("Unknown effect: {}", effect))),
+        _ => Err(AudioEffectError::EffectProcessing(format!(
+            "Unknown effect: {}",
+            effect
+        ))),
     }
 }
 
@@ -766,12 +801,10 @@ fn apply_demon(samples: Vec<f32>, sample_rate: u32, channels: u16) -> Vec<f32> {
     let alpha = lp_alpha(3000.0, sample_rate as f32);
     let mut out = output;
     let mut state = vec![0.0f32; ch];
-    let frames = out.len() / ch;
-    for i in 0..frames {
-        for c in 0..ch {
-            let idx = i * ch + c;
-            state[c] += alpha * (out[idx] - state[c]);
-            out[idx] = state[c];
+    for frame in out.chunks_mut(ch) {
+        for (c, s) in state.iter_mut().enumerate() {
+            *s += alpha * (frame[c] - *s);
+            frame[c] = *s;
         }
     }
     out
@@ -806,30 +839,16 @@ pub async fn compress_and_save_mp3_with_effect(
 
 /// Check if an effect name is valid
 pub fn is_valid_effect(effect: &str) -> bool {
-    matches!(
-        effect,
-        "none" | "chipmunk" | "demon" | "woman" | "random"
-    )
+    matches!(effect, "none" | "chipmunk" | "demon" | "woman" | "random")
 }
 
 /// Get available effects
-pub const AVAILABLE_EFFECTS: &[&str] = &[
-    "none",
-    "chipmunk",
-    "demon",
-    "woman",
-    "random",
-];
+pub const AVAILABLE_EFFECTS: &[&str] = &["none", "chipmunk", "demon", "woman", "random"];
 
 /// Pool for resolving a "random" effect request: every real effect plus the
 /// pass-through "none". Plain speech is a legitimate random outcome, so a
 /// "random" pick may occasionally come out with no effect applied.
-pub const RANDOM_EFFECT_POOL: &[&str] = &[
-    "none",
-    "chipmunk",
-    "demon",
-    "woman",
-];
+pub const RANDOM_EFFECT_POOL: &[&str] = &["none", "chipmunk", "demon", "woman"];
 
 /// Pick a uniformly random effect from [`RANDOM_EFFECT_POOL`] (real effects
 /// plus "none"). Central helper so every feature that resolves a "random"
@@ -881,7 +900,12 @@ mod tests {
         let speed = 2.0f32.powf(5.0 / 12.0);
         let out = change_speed(input.clone(), speed, 1);
         let expected_len = (n as f32 / speed) as usize;
-        assert!((out.len() as i64 - expected_len as i64).abs() <= 2, "len {} != {}", out.len(), expected_len);
+        assert!(
+            (out.len() as i64 - expected_len as i64).abs() <= 2,
+            "len {} != {}",
+            out.len(),
+            expected_len
+        );
         // Peak preserved (no massive attenuation or explosion)
         let peak = out.iter().fold(0.0f32, |p, s| p.max(s.abs()));
         assert!(peak > 0.4 && peak < 1.1, "peak {}", peak);
@@ -899,7 +923,11 @@ mod tests {
             input.push((std::f32::consts::TAU * 880.0 * t).sin());
         }
         let out = resample_audio(input, 44100, 24000, 2);
-        assert_eq!(out.len() % 2, 0, "interleaved layout must stay frame-aligned");
+        assert_eq!(
+            out.len() % 2,
+            0,
+            "interleaved layout must stay frame-aligned"
+        );
     }
 
     #[test]
@@ -921,7 +949,9 @@ mod tests {
         write_wav_file(path.to_str().unwrap(), &samples, 24000, 1)
             .await
             .expect("write wav");
-        let (back, rate, ch) = read_wav_file(path.to_str().unwrap()).await.expect("read wav");
+        let (back, rate, ch) = read_wav_file(path.to_str().unwrap())
+            .await
+            .expect("read wav");
         let _ = std::fs::remove_file(&path);
         assert_eq!(rate, 24000);
         assert_eq!(ch, 1);
@@ -1026,7 +1056,8 @@ mod tests {
         assert!(
             (got - expected).abs() / expected < 0.03,
             "dominant freq {:.1} Hz, expected ~{:.1} Hz",
-            got, expected
+            got,
+            expected
         );
 
         // Duration stretch: a 1 kHz tone-burst gap pattern survives, lengthened.
@@ -1063,7 +1094,11 @@ mod tests {
                 let out = time_stretch_wsola(samples.clone(), rate, channels);
                 assert_eq!(out.len() % channels as usize, 0);
                 if frames <= win + 1 {
-                    assert_eq!(out.len(), samples.len(), "short clips must be left untouched");
+                    assert_eq!(
+                        out.len(),
+                        samples.len(),
+                        "short clips must be left untouched"
+                    );
                 } else {
                     assert!(!out.is_empty());
                 }

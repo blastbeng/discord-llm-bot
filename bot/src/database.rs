@@ -2,7 +2,7 @@ use sqlx::SqlitePool;
 
 pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     log::debug!("init_db: creating tables if not exists");
-    
+
     // Create sentences table with additional metadata columns.
     // If the table already exists from the old Python bot (which only had
     // id + sentence), CREATE TABLE IF NOT EXISTS is a no-op and we rely on
@@ -14,7 +14,7 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             usage_count INTEGER DEFAULT 0,
             last_used_at TIMESTAMP
-        )"
+        )",
     )
     .execute(pool)
     .await?;
@@ -30,7 +30,28 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             added_by TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (guild_id, target_id)
-        )"
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // Add optional expiry metadata to the allowlist (legacy tables lack it).
+    let access_columns: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, type FROM pragma_table_info('discord_bot_access')")
+            .fetch_all(pool)
+            .await?;
+    let has_expires_at = access_columns
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("expires_at"));
+    if !has_expires_at {
+        log::info!("init_db: adding expires_at column to discord_bot_access");
+        sqlx::query("ALTER TABLE discord_bot_access ADD COLUMN expires_at INTEGER")
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_discord_bot_access_expires
+         ON discord_bot_access(expires_at)",
     )
     .execute(pool)
     .await?;
@@ -42,7 +63,48 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             guild_id TEXT PRIMARY KEY,
             volume REAL NOT NULL DEFAULT 1.0,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )"
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // Persistent /ask conversation history per guild (survives restarts).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS conversation_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_conversation_history_guild
+         ON conversation_history(guild_id, id)",
+    )
+    .execute(pool)
+    .await?;
+
+    // Per-guild eavesdrop toggle (default comes from VOICE_EAVESDROP_ENABLED
+    // when no row exists) and per-guild excluded voice channels.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS guild_eavesdrop_settings (
+            guild_id TEXT PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS eavesdrop_excluded_channels (
+            guild_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (guild_id, channel_id)
+        )",
     )
     .execute(pool)
     .await?;
@@ -50,33 +112,37 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Migrate legacy Python bot tables that only had id + sentence columns.
     // SQLite doesn't support ADD COLUMN IF NOT EXISTS, so we check
     // PRAGMA table_info and add columns conditionally.
-    let columns: Vec<(String, String)> = sqlx::query_as(
-        "SELECT name, type FROM pragma_table_info('sentences')"
-    )
-    .fetch_all(pool)
-    .await?;
-    
-    let existing: std::collections::HashSet<String> = columns.iter().map(|(n, _)| n.to_lowercase()).collect();
-    
+    let columns: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, type FROM pragma_table_info('sentences')")
+            .fetch_all(pool)
+            .await?;
+
+    let existing: std::collections::HashSet<String> =
+        columns.iter().map(|(n, _)| n.to_lowercase()).collect();
+
     if !existing.contains("created_at") {
         log::info!("init_db: migrating legacy table — adding created_at column");
         // SQLite does not allow non-constant defaults like CURRENT_TIMESTAMP
         // in ALTER TABLE ADD COLUMN. Add the column without a default, then
         // backfill existing rows so they have a valid timestamp.
         sqlx::query("ALTER TABLE sentences ADD COLUMN created_at TIMESTAMP")
-            .execute(pool).await?;
+            .execute(pool)
+            .await?;
         sqlx::query("UPDATE sentences SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL")
-            .execute(pool).await?;
+            .execute(pool)
+            .await?;
     }
     if !existing.contains("usage_count") {
         log::info!("init_db: migrating legacy table — adding usage_count column");
         sqlx::query("ALTER TABLE sentences ADD COLUMN usage_count INTEGER DEFAULT 0")
-            .execute(pool).await?;
+            .execute(pool)
+            .await?;
     }
     if !existing.contains("last_used_at") {
         log::info!("init_db: migrating legacy table — adding last_used_at column");
         sqlx::query("ALTER TABLE sentences ADD COLUMN last_used_at TIMESTAMP")
-            .execute(pool).await?;
+            .execute(pool)
+            .await?;
     }
 
     // If a previous run of this migration was interrupted (e.g. the process
@@ -87,15 +153,17 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // the leftover table. This also makes the migration below safe to run
     // again without tripping "table sentences_old already exists".
     let old_exists: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sentences_old'"
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sentences_old'",
     )
     .fetch_one(pool)
     .await?;
     if old_exists > 0 {
-        log::info!("init_db: found leftover sentences_old from an interrupted migration — recovering");
+        log::info!(
+            "init_db: found leftover sentences_old from an interrupted migration — recovering"
+        );
         sqlx::query(
             "INSERT OR IGNORE INTO sentences (id, sentence, created_at, usage_count, last_used_at)
-             SELECT id, sentence, created_at, usage_count, last_used_at FROM sentences_old"
+             SELECT id, sentence, created_at, usage_count, last_used_at FROM sentences_old",
         )
         .execute(pool)
         .await?;
@@ -126,7 +194,7 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         // (only a plain, non-unique index on sentence).
         let unique_auto_index: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_index_list('sentences')
-             WHERE \"unique\" = 1 AND origin = 'u'"
+             WHERE \"unique\" = 1 AND origin = 'u'",
         )
         .fetch_one(pool)
         .await?;
@@ -140,7 +208,7 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         let result = sqlx::query(
             "DELETE FROM sentences WHERE id NOT IN (
                 SELECT MIN(id) FROM sentences GROUP BY sentence
-            )"
+            )",
         )
         .execute(pool)
         .await?;
@@ -160,7 +228,7 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 usage_count INTEGER DEFAULT 0,
                 last_used_at TIMESTAMP
-            )"
+            )",
         )
         .execute(pool)
         .await?;
@@ -168,7 +236,7 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO sentences (id, sentence, created_at, usage_count, last_used_at)
              SELECT id, sentence, created_at, usage_count, last_used_at
-             FROM sentences_old"
+             FROM sentences_old",
         )
         .execute(pool)
         .await?;
@@ -188,31 +256,35 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let dupe_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sentences WHERE id NOT IN (
             SELECT MIN(id) FROM sentences GROUP BY sentence
-        )"
+        )",
     )
     .fetch_one(pool)
     .await?;
 
     if dupe_count > 0 {
-        log::info!("init_db: found {} duplicate sentences, removing them", dupe_count);
+        log::info!(
+            "init_db: found {} duplicate sentences, removing them",
+            dupe_count
+        );
         let result = sqlx::query(
             "DELETE FROM sentences WHERE id NOT IN (
                 SELECT MIN(id) FROM sentences GROUP BY sentence
-            )"
+            )",
         )
         .execute(pool)
         .await?;
-        log::info!("init_db: removed {} duplicate sentences", result.rows_affected());
+        log::info!(
+            "init_db: removed {} duplicate sentences",
+            result.rows_affected()
+        );
     } else {
         log::debug!("init_db: no duplicate sentences found");
     }
 
     // Create index for better query performance
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_sentence ON sentences(sentence)"
-    )
-    .execute(pool)
-    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_sentence ON sentences(sentence)")
+        .execute(pool)
+        .await?;
 
     log::debug!("init_db: database schema initialized successfully");
     Ok(())
@@ -220,32 +292,33 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 
 pub async fn insert_sentence(pool: &SqlitePool, sentence: &str) -> Result<(), sqlx::Error> {
     log::debug!("insert_sentence: inserting '{}'", sentence);
-    
+
     // Insert or update sentence with usage counter increment
     let result = sqlx::query(
-        "INSERT INTO sentences (sentence, created_at, usage_count) 
+        "INSERT INTO sentences (sentence, created_at, usage_count)
          VALUES (?, CURRENT_TIMESTAMP, 1)
-         ON CONFLICT(sentence) DO UPDATE SET 
+         ON CONFLICT(sentence) DO UPDATE SET
             usage_count = usage_count + 1,
-            last_used_at = CURRENT_TIMESTAMP"
+            last_used_at = CURRENT_TIMESTAMP",
     )
     .bind(sentence)
     .execute(pool)
     .await?;
 
     let rows_affected = result.rows_affected();
-    log::debug!("insert_sentence: {} rows affected for sentence", rows_affected);
+    log::debug!(
+        "insert_sentence: {} rows affected for sentence",
+        rows_affected
+    );
     Ok(())
 }
 
 /// Pick one random sentence directly in SQL (bounded query — never loads the
 /// whole table into memory).
 pub async fn select_random_sentence(pool: &SqlitePool) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT sentence FROM sentences ORDER BY RANDOM() LIMIT 1"
-    )
-    .fetch_optional(pool)
-    .await
+    sqlx::query_scalar::<_, String>("SELECT sentence FROM sentences ORDER BY RANDOM() LIMIT 1")
+        .fetch_optional(pool)
+        .await
 }
 
 /// Pick one random sentence containing `text` (case-insensitive, escaped LIKE).
@@ -258,7 +331,7 @@ pub async fn select_random_like_sentence(
     sqlx::query_scalar::<_, String>(
         "SELECT sentence FROM sentences
          WHERE sentence LIKE ? ESCAPE '\\' COLLATE NOCASE
-         ORDER BY RANDOM() LIMIT 1"
+         ORDER BY RANDOM() LIMIT 1",
     )
     .bind(&pattern)
     .fetch_optional(pool)
@@ -279,16 +352,21 @@ fn escape_like(text: &str) -> String {
 /// Fetch sentences ordered by least-used first, for the background generator.
 /// This deterministic ordering ensures the generator processes the least-cached
 /// sentences first and eventually covers all entries.
-pub async fn select_sentences_for_generation(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
+pub async fn select_sentences_for_generation(
+    pool: &SqlitePool,
+) -> Result<Vec<String>, sqlx::Error> {
     log::debug!("select_sentences_for_generation: fetching sentences ordered by usage_count ASC");
     let rows = sqlx::query_scalar::<_, String>(
-        "SELECT sentence FROM sentences 
-         ORDER BY usage_count ASC, created_at ASC"
+        "SELECT sentence FROM sentences
+         ORDER BY usage_count ASC, created_at ASC",
     )
     .fetch_all(pool)
     .await?;
 
-    log::debug!("select_sentences_for_generation: retrieved {} sentences", rows.len());
+    log::debug!(
+        "select_sentences_for_generation: retrieved {} sentences",
+        rows.len()
+    );
     Ok(rows)
 }
 
@@ -298,13 +376,16 @@ pub async fn populate_db_if_empty(pool: &SqlitePool) -> Result<(), sqlx::Error> 
         .await?;
 
     log::debug!("populate_db_if_empty: current sentence count = {}", count);
-    
+
     if count == 0 {
         // Database is empty, populate from file
         populate_from_file(pool).await?;
     } else {
         // Check if there are new entries in the file that need to be added
-        log::info!("Database already has {} sentences. Checking for updates...", count);
+        log::info!(
+            "Database already has {} sentences. Checking for updates...",
+            count
+        );
         update_existing_database(pool).await?;
     }
 
@@ -313,14 +394,19 @@ pub async fn populate_db_if_empty(pool: &SqlitePool) -> Result<(), sqlx::Error> 
 
 /// Populate database from config/sentences.txt file
 async fn populate_from_file(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    if !tokio::fs::try_exists("config/sentences.txt").await.unwrap_or(false) {
+    if !tokio::fs::try_exists("config/sentences.txt")
+        .await
+        .unwrap_or(false)
+    {
         log::warn!("populate_db_if_empty: no sentences.txt file found for population");
         return Ok(());
     }
 
     log::info!("Populating database from config/sentences.txt...");
-    let contents = tokio::fs::read_to_string("config/sentences.txt").await.unwrap_or_default();
-    
+    let contents = tokio::fs::read_to_string("config/sentences.txt")
+        .await
+        .unwrap_or_default();
+
     if contents.is_empty() {
         log::warn!("populate_db_if_empty: sentences.txt file is empty");
         return Ok(());
@@ -335,14 +421,19 @@ async fn populate_from_file(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         }
     }
 
-    log::info!("Database populated successfully: {} sentences added", inserted_count);
+    log::info!(
+        "Database populated successfully: {} sentences added",
+        inserted_count
+    );
     Ok(())
 }
 
 /// Update existing database with new or modified sentences from file
 async fn update_existing_database(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let contents = tokio::fs::read_to_string("config/sentences.txt").await.unwrap_or_default();
-    
+    let contents = tokio::fs::read_to_string("config/sentences.txt")
+        .await
+        .unwrap_or_default();
+
     if contents.is_empty() {
         log::debug!("update_existing_database: no sentences file content available");
         return Ok(());
@@ -350,14 +441,17 @@ async fn update_existing_database(pool: &SqlitePool) -> Result<(), sqlx::Error> 
 
     // Get current database sentences for comparison, deterministically sorted.
     // No randomization needed here — we just need a stable set to diff against.
-    let existing_sentences: Vec<String> = sqlx::query_scalar(
-        "SELECT sentence FROM sentences ORDER BY sentence"
-    )
-    .fetch_all(pool)
-    .await?;
-    let existing_set: std::collections::HashSet<String> = existing_sentences.iter().cloned().collect();
+    let existing_sentences: Vec<String> =
+        sqlx::query_scalar("SELECT sentence FROM sentences ORDER BY sentence")
+            .fetch_all(pool)
+            .await?;
+    let existing_set: std::collections::HashSet<String> =
+        existing_sentences.iter().cloned().collect();
 
-    log::info!("update_existing_database: {} sentences in database", existing_sentences.len());
+    log::info!(
+        "update_existing_database: {} sentences in database",
+        existing_sentences.len()
+    );
 
     // Insert any new sentences from file
     let mut updated_count = 0;
@@ -369,8 +463,11 @@ async fn update_existing_database(pool: &SqlitePool) -> Result<(), sqlx::Error> 
         }
     }
 
-    log::info!("update_existing_database: {} new sentences added", updated_count);
-    
+    log::info!(
+        "update_existing_database: {} new sentences added",
+        updated_count
+    );
+
     // Log database statistics
     let stats = get_db_statistics(pool).await?;
     log::info!("Database statistics: {}", stats);
@@ -378,8 +475,9 @@ async fn update_existing_database(pool: &SqlitePool) -> Result<(), sqlx::Error> 
     Ok(())
 }
 
-/// Add a user or role to the per-guild bot access allowlist.
+/// Add a user or role to the per-guild bot access allowlist without expiry.
 /// Returns true if a new grant was inserted, false if it already existed.
+#[cfg(test)]
 pub async fn allow_bot_target(
     pool: &SqlitePool,
     guild_id: u64,
@@ -387,14 +485,34 @@ pub async fn allow_bot_target(
     target_type: &str,
     added_by: u64,
 ) -> Result<bool, sqlx::Error> {
+    allow_bot_target_with_expiry(pool, guild_id, target_id, target_type, added_by, None).await
+}
+
+/// Add or update a per-guild access grant, optionally expiring at the given
+/// unix timestamp (seconds). Returns true when a new/updated grant was stored.
+pub async fn allow_bot_target_with_expiry(
+    pool: &SqlitePool,
+    guild_id: u64,
+    target_id: u64,
+    target_type: &str,
+    added_by: u64,
+    expires_at: Option<i64>,
+) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
-        "INSERT OR IGNORE INTO discord_bot_access (guild_id, target_id, target_type, added_by)
-         VALUES (?, ?, ?, ?)"
+        "INSERT INTO discord_bot_access (guild_id, target_id, target_type, added_by, expires_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(guild_id, target_id) DO UPDATE SET
+            target_type = excluded.target_type,
+            added_by = excluded.added_by,
+            expires_at = excluded.expires_at
+         WHERE discord_bot_access.target_type != excluded.target_type
+            OR discord_bot_access.expires_at IS NOT excluded.expires_at",
     )
     .bind(guild_id.to_string())
     .bind(target_id.to_string())
     .bind(target_type)
     .bind(added_by.to_string())
+    .bind(expires_at)
     .execute(pool)
     .await?;
     Ok(result.rows_affected() > 0)
@@ -407,24 +525,60 @@ pub async fn deny_bot_target(
     guild_id: u64,
     target_id: u64,
 ) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query(
-        "DELETE FROM discord_bot_access WHERE guild_id = ? AND target_id = ?"
-    )
-    .bind(guild_id.to_string())
-    .bind(target_id.to_string())
-    .execute(pool)
-    .await?;
+    let result = sqlx::query("DELETE FROM discord_bot_access WHERE guild_id = ? AND target_id = ?")
+        .bind(guild_id.to_string())
+        .bind(target_id.to_string())
+        .execute(pool)
+        .await?;
     Ok(result.rows_affected() > 0)
 }
 
-/// List all access grants for a guild as `(target_type, target_id)`.
+/// A detailed allowlist row for `/access-list` and auditing.
+#[derive(sqlx::FromRow, Clone, Debug)]
+pub struct AccessGrant {
+    pub target_type: String,
+    pub target_id: String,
+    pub added_by: String,
+    pub expires_at: Option<i64>,
+}
+
+/// Delete expired allowlist grants. Returns the number of removed rows.
+pub async fn purge_expired_access(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "DELETE FROM discord_bot_access
+         WHERE expires_at IS NOT NULL AND expires_at <= CAST(strftime('%s','now') AS INTEGER)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// List active access grants for a guild as `(target_type, target_id)`.
+#[cfg(test)]
 pub async fn list_bot_access(
     pool: &SqlitePool,
     guild_id: u64,
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT target_type, target_id FROM discord_bot_access
-         WHERE guild_id = ? ORDER BY target_type, created_at"
+         WHERE guild_id = ? AND (expires_at IS NULL OR expires_at > CAST(strftime('%s','now') AS INTEGER))
+         ORDER BY target_type, created_at"
+    )
+    .bind(guild_id.to_string())
+    .fetch_all(pool)
+    .await
+}
+
+/// List active access grants with metadata for paginated display.
+pub async fn list_bot_access_detailed(
+    pool: &SqlitePool,
+    guild_id: u64,
+) -> Result<Vec<AccessGrant>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT target_type, target_id, added_by, expires_at
+         FROM discord_bot_access
+         WHERE guild_id = ? AND (expires_at IS NULL OR expires_at > CAST(strftime('%s','now') AS INTEGER))
+         ORDER BY target_type, created_at, target_id",
     )
     .bind(guild_id.to_string())
     .fetch_all(pool)
@@ -435,10 +589,9 @@ pub async fn list_bot_access(
 pub async fn load_guild_volumes(
     pool: &SqlitePool,
 ) -> Result<std::collections::HashMap<u64, f32>, sqlx::Error> {
-    let rows: Vec<(String, f64)> =
-        sqlx::query_as("SELECT guild_id, volume FROM guild_settings")
-            .fetch_all(pool)
-            .await?;
+    let rows: Vec<(String, f64)> = sqlx::query_as("SELECT guild_id, volume FROM guild_settings")
+        .fetch_all(pool)
+        .await?;
     let mut map = std::collections::HashMap::new();
     for (guild_id, volume) in rows {
         if let Ok(id) = guild_id.parse::<u64>() {
@@ -459,7 +612,7 @@ pub async fn set_guild_volume(
          VALUES (?, ?, CURRENT_TIMESTAMP)
          ON CONFLICT(guild_id) DO UPDATE SET
             volume = excluded.volume,
-            updated_at = CURRENT_TIMESTAMP"
+            updated_at = CURRENT_TIMESTAMP",
     )
     .bind(guild_id.to_string())
     .bind(volume.clamp(0.0, 1.0) as f64)
@@ -477,19 +630,24 @@ pub async fn is_bot_user_allowed(
     role_ids: &[u64],
 ) -> Result<bool, sqlx::Error> {
     let grants: Vec<(String, String)> = sqlx::query_as(
-        "SELECT target_type, target_id FROM discord_bot_access WHERE guild_id = ?"
+        "SELECT target_type, target_id FROM discord_bot_access
+         WHERE guild_id = ?
+           AND (expires_at IS NULL OR expires_at > CAST(strftime('%s','now') AS INTEGER))",
     )
     .bind(guild_id.to_string())
     .fetch_all(pool)
     .await?;
 
     let user_str = user_id.to_string();
+    let guild_str = guild_id.to_string();
     let role_strs: std::collections::HashSet<String> =
         role_ids.iter().map(|id| id.to_string()).collect();
 
     for (target_type, target_id) in grants {
         match target_type.as_str() {
             "user" if target_id == user_str => return Ok(true),
+            // @everyone is represented by the guild's own role id.
+            "role" | "everyone" if target_id == guild_str => return Ok(true),
             "role" if role_strs.contains(&target_id) => return Ok(true),
             _ => {}
         }
@@ -497,24 +655,174 @@ pub async fn is_bot_user_allowed(
     Ok(false)
 }
 
+/// Load the most recent conversation messages for a guild, oldest first.
+pub async fn load_conversation_history(
+    pool: &SqlitePool,
+    guild_id: u64,
+    limit: i64,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let limit = limit.max(1);
+    let mut rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT role, content FROM conversation_history
+         WHERE guild_id = ?
+         ORDER BY id DESC
+         LIMIT ?",
+    )
+    .bind(guild_id.to_string())
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows.reverse();
+    Ok(rows)
+}
+
+/// Append user/assistant messages and trim the guild history to the newest
+/// `max_messages` rows.
+pub async fn append_conversation_messages(
+    pool: &SqlitePool,
+    guild_id: u64,
+    messages: &[(&str, &str)],
+    max_messages: i64,
+) -> Result<(), sqlx::Error> {
+    let guild = guild_id.to_string();
+    for (role, content) in messages {
+        sqlx::query("INSERT INTO conversation_history (guild_id, role, content) VALUES (?, ?, ?)")
+            .bind(&guild)
+            .bind(*role)
+            .bind(*content)
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query(
+        "DELETE FROM conversation_history
+         WHERE guild_id = ? AND id NOT IN (
+             SELECT id FROM conversation_history
+             WHERE guild_id = ? ORDER BY id DESC LIMIT ?
+         )",
+    )
+    .bind(&guild)
+    .bind(&guild)
+    .bind(max_messages.max(1))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Delete all conversation history for a guild. Returns the removed row count.
+pub async fn clear_conversation_history(
+    pool: &SqlitePool,
+    guild_id: u64,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM conversation_history WHERE guild_id = ?")
+        .bind(guild_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected())
+}
+
+/// Load a guild's explicit eavesdrop toggle, or None when it follows the
+/// env-configured default.
+pub async fn get_guild_eavesdrop_setting(
+    pool: &SqlitePool,
+    guild_id: u64,
+) -> Result<Option<bool>, sqlx::Error> {
+    let value: Option<i64> =
+        sqlx::query_scalar("SELECT enabled FROM guild_eavesdrop_settings WHERE guild_id = ?")
+            .bind(guild_id.to_string())
+            .fetch_optional(pool)
+            .await?;
+    Ok(value.map(|v| v != 0))
+}
+
+/// Persist a guild's eavesdrop toggle.
+pub async fn set_guild_eavesdrop_setting(
+    pool: &SqlitePool,
+    guild_id: u64,
+    enabled: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO guild_eavesdrop_settings (guild_id, enabled, updated_at)
+         VALUES (?, ?, CURRENT_TIMESTAMP)
+         ON CONFLICT(guild_id) DO UPDATE SET
+            enabled = excluded.enabled,
+            updated_at = CURRENT_TIMESTAMP",
+    )
+    .bind(guild_id.to_string())
+    .bind(enabled as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Exclude a voice channel from eavesdrop in a guild. Returns true if newly inserted.
+pub async fn add_eavesdrop_excluded_channel(
+    pool: &SqlitePool,
+    guild_id: u64,
+    channel_id: u64,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "INSERT OR IGNORE INTO eavesdrop_excluded_channels (guild_id, channel_id)
+         VALUES (?, ?)",
+    )
+    .bind(guild_id.to_string())
+    .bind(channel_id.to_string())
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Remove a channel from a guild's eavesdrop exclusion list. Returns true if removed.
+pub async fn remove_eavesdrop_excluded_channel(
+    pool: &SqlitePool,
+    guild_id: u64,
+    channel_id: u64,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "DELETE FROM eavesdrop_excluded_channels WHERE guild_id = ? AND channel_id = ?",
+    )
+    .bind(guild_id.to_string())
+    .bind(channel_id.to_string())
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// List voice channel ids excluded from eavesdrop for a guild.
+pub async fn list_eavesdrop_excluded_channels(
+    pool: &SqlitePool,
+    guild_id: u64,
+) -> Result<Vec<u64>, sqlx::Error> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT channel_id FROM eavesdrop_excluded_channels
+         WHERE guild_id = ? ORDER BY created_at, channel_id",
+    )
+    .bind(guild_id.to_string())
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().filter_map(|s| s.parse().ok()).collect())
+}
+
 /// Get comprehensive database statistics
 pub async fn get_db_statistics(pool: &SqlitePool) -> Result<String, sqlx::Error> {
     // Fetch various metrics from the database
-    let total_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sentences").fetch_one(pool).await?;
-    
+    let total_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sentences")
+        .fetch_one(pool)
+        .await?;
+
     // COALESCE handles the empty-database case: MIN/MAX/AVG return NULL when
     // there are no rows, which would otherwise fail to deserialize into i64/f64.
-    let min_usage: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MIN(usage_count), 0) FROM sentences"
-    ).fetch_one(pool).await?;
+    let min_usage: i64 = sqlx::query_scalar("SELECT COALESCE(MIN(usage_count), 0) FROM sentences")
+        .fetch_one(pool)
+        .await?;
 
-    let max_usage: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(usage_count), 0) FROM sentences"
-    ).fetch_one(pool).await?;
+    let max_usage: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(usage_count), 0) FROM sentences")
+        .fetch_one(pool)
+        .await?;
 
-    let avg_usage: f64 = sqlx::query_scalar::<_, f64>(
-        "SELECT COALESCE(AVG(usage_count), 0) FROM sentences"
-    ).fetch_one(pool).await?;
+    let avg_usage: f64 =
+        sqlx::query_scalar::<_, f64>("SELECT COALESCE(AVG(usage_count), 0) FROM sentences")
+            .fetch_one(pool)
+            .await?;
 
     Ok(format!(
         "Total: {} | Min Usage: {} | Max Usage: {} | Avg Usage: {:.2}",
@@ -554,11 +862,55 @@ mod tests {
         let grants = list_bot_access(&pool, 1).await.unwrap();
         assert_eq!(grants.len(), 2);
         assert!(grants.iter().any(|(kind, id)| kind == "user" && id == "42"));
-        assert!(grants.iter().any(|(kind, id)| kind == "role" && id == "100"));
+        assert!(grants
+            .iter()
+            .any(|(kind, id)| kind == "role" && id == "100"));
 
         assert!(deny_bot_target(&pool, 1, 42).await.unwrap());
         assert!(!deny_bot_target(&pool, 1, 42).await.unwrap());
         assert!(!is_bot_user_allowed(&pool, 1, 42, &[]).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn allowlist_expiry_everyone_and_detailed_metadata() {
+        let pool = test_pool().await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        // Expired grant does not authorize.
+        assert!(
+            allow_bot_target_with_expiry(&pool, 5, 42, "user", 7, Some(now - 60))
+                .await
+                .unwrap()
+        );
+        assert!(!is_bot_user_allowed(&pool, 5, 42, &[]).await.unwrap());
+        assert!(list_bot_access(&pool, 5).await.unwrap().is_empty());
+
+        // Future grant authorizes and is listed with metadata.
+        assert!(
+            allow_bot_target_with_expiry(&pool, 5, 43, "user", 7, Some(now + 3600))
+                .await
+                .unwrap()
+        );
+        assert!(is_bot_user_allowed(&pool, 5, 43, &[]).await.unwrap());
+        let detailed = list_bot_access_detailed(&pool, 5).await.unwrap();
+        assert_eq!(detailed.len(), 1);
+        assert_eq!(detailed[0].target_id, "43");
+        assert_eq!(detailed[0].added_by, "7");
+        assert!(detailed[0].expires_at.is_some());
+
+        // @everyone grant (role id == guild id) authorizes everyone.
+        assert!(allow_bot_target(&pool, 5, 5, "role", 7).await.unwrap());
+        assert!(is_bot_user_allowed(&pool, 5, 999, &[]).await.unwrap());
+        // Other guilds remain denied.
+        assert!(!is_bot_user_allowed(&pool, 6, 999, &[]).await.unwrap());
+
+        // Purging removes only expired rows.
+        let purged = purge_expired_access(&pool).await.unwrap();
+        assert_eq!(purged, 1);
+        let remaining = list_bot_access(&pool, 5).await.unwrap();
+        assert_eq!(remaining.len(), 2);
     }
 
     #[tokio::test]
@@ -570,14 +922,23 @@ mod tests {
         insert_sentence(&pool, "axb").await.unwrap();
 
         assert_eq!(
-            select_random_like_sentence(&pool, "100%").await.unwrap().as_deref(),
+            select_random_like_sentence(&pool, "100%")
+                .await
+                .unwrap()
+                .as_deref(),
             Some("100% reale")
         );
         assert_eq!(
-            select_random_like_sentence(&pool, "a_b").await.unwrap().as_deref(),
+            select_random_like_sentence(&pool, "a_b")
+                .await
+                .unwrap()
+                .as_deref(),
             Some("a_b")
         );
-        assert!(select_random_like_sentence(&pool, "1000%").await.unwrap().is_none());
+        assert!(select_random_like_sentence(&pool, "1000%")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -588,5 +949,70 @@ mod tests {
         let loaded = load_guild_volumes(&pool).await.unwrap();
         assert!((loaded.get(&10).copied().unwrap() - 0.42).abs() < 0.001);
         assert!((loaded.get(&11).copied().unwrap() - 1.0).abs() < 0.001);
+    }
+
+    #[tokio::test]
+    async fn conversation_history_persists_trims_and_resets() {
+        let pool = test_pool().await;
+        append_conversation_messages(&pool, 1, &[("user", "q1"), ("assistant", "a1")], 20)
+            .await
+            .unwrap();
+        append_conversation_messages(&pool, 1, &[("user", "q2"), ("assistant", "a2")], 20)
+            .await
+            .unwrap();
+        let loaded = load_conversation_history(&pool, 1, 20).await.unwrap();
+        assert_eq!(loaded.len(), 4);
+        assert_eq!(loaded[0], ("user".to_string(), "q1".to_string()));
+        assert_eq!(loaded[3], ("assistant".to_string(), "a2".to_string()));
+
+        // Trim keeps only the newest messages.
+        append_conversation_messages(&pool, 1, &[("user", "q3"), ("assistant", "a3")], 4)
+            .await
+            .unwrap();
+        let trimmed = load_conversation_history(&pool, 1, 20).await.unwrap();
+        assert_eq!(trimmed.len(), 4);
+        assert_eq!(trimmed[0].1, "q2");
+        assert_eq!(trimmed[3].1, "a3");
+
+        // Other guilds are isolated and reset removes only the target guild.
+        append_conversation_messages(&pool, 2, &[("user", "other")], 20)
+            .await
+            .unwrap();
+        assert_eq!(clear_conversation_history(&pool, 1).await.unwrap(), 4);
+        assert!(load_conversation_history(&pool, 1, 20)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            load_conversation_history(&pool, 2, 20).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn eavesdrop_settings_and_exclusions_are_per_guild() {
+        let pool = test_pool().await;
+        assert_eq!(get_guild_eavesdrop_setting(&pool, 1).await.unwrap(), None);
+        set_guild_eavesdrop_setting(&pool, 1, true).await.unwrap();
+        assert_eq!(
+            get_guild_eavesdrop_setting(&pool, 1).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(get_guild_eavesdrop_setting(&pool, 2).await.unwrap(), None);
+
+        assert!(add_eavesdrop_excluded_channel(&pool, 1, 111).await.unwrap());
+        assert!(!add_eavesdrop_excluded_channel(&pool, 1, 111).await.unwrap());
+        assert!(add_eavesdrop_excluded_channel(&pool, 1, 222).await.unwrap());
+        assert_eq!(
+            list_eavesdrop_excluded_channels(&pool, 1).await.unwrap(),
+            vec![111, 222]
+        );
+        assert!(list_eavesdrop_excluded_channels(&pool, 2).await.unwrap().is_empty());
+        assert!(remove_eavesdrop_excluded_channel(&pool, 1, 111).await.unwrap());
+        assert!(!remove_eavesdrop_excluded_channel(&pool, 1, 111).await.unwrap());
+        assert_eq!(
+            list_eavesdrop_excluded_channels(&pool, 1).await.unwrap(),
+            vec![222]
+        );
     }
 }

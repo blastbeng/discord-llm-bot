@@ -77,7 +77,6 @@ pub fn reset_diagnostics(guild_id: u64) {
     HEALTH.lock().unwrap().diagnostics.remove(&guild_id);
 }
 
-
 /// Install (once per `Call`) the songbird handlers that surface voice
 /// connection problems in the log.
 pub fn install_diagnostics(handler: &mut songbird::Call, guild_id: u64) {
@@ -94,8 +93,14 @@ pub fn install_diagnostics(handler: &mut songbird::Call, guild_id: u64) {
     ] {
         handler.add_global_event(event, CoreDiagnostics);
     }
-    handler.add_global_event(Event::Track(TrackEvent::Error), TrackDiagnostics("failed", true));
-    handler.add_global_event(Event::Track(TrackEvent::End), TrackDiagnostics("ended", false));
+    handler.add_global_event(
+        Event::Track(TrackEvent::Error),
+        TrackDiagnostics("failed", true),
+    );
+    handler.add_global_event(
+        Event::Track(TrackEvent::End),
+        TrackDiagnostics("ended", false),
+    );
 }
 
 /// Logs driver connect/reconnect/disconnect events.
@@ -141,9 +146,17 @@ impl EventHandler for TrackDiagnostics {
     async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
         if let EventContext::Track(tracks) = ctx {
             if self.1 {
-                log::warn!("voice: track {} ({} track(s) affected)", self.0, tracks.len());
+                log::warn!(
+                    "voice: track {} ({} track(s) affected)",
+                    self.0,
+                    tracks.len()
+                );
             } else {
-                log::debug!("voice: track {} ({} track(s) affected)", self.0, tracks.len());
+                log::debug!(
+                    "voice: track {} ({} track(s) affected)",
+                    self.0,
+                    tracks.len()
+                );
             }
         }
         None

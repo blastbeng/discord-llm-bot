@@ -59,7 +59,7 @@ pub fn config_here_i_am() -> bool {
 /// context (`Data`) and the long-running background loops (scanner,
 /// idle-disconnect), which are spawned before poise's user data exists.
 /// Every field is an `Arc` so clones stay in sync across owners.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct AutoJoinShared {
     pub here_i_am_enabled: bool,
     pub last_here_i_am: std::sync::Arc<std::sync::Mutex<HashMap<u64, Instant>>>,
@@ -153,7 +153,10 @@ pub fn config_idle_disconnect_secs() -> u64 {
 /// Best-effort user display name: cache first, then one HTTP lookup.
 async fn resolve_user_name(ctx: &serenity::Context, user_id: serenity::UserId) -> String {
     if let Some(user) = ctx.cache.user(user_id) {
-        return user.global_name.clone().unwrap_or_else(|| user.name.clone());
+        return user
+            .global_name
+            .clone()
+            .unwrap_or_else(|| user.name.clone());
     }
     user_id
         .to_user(ctx.http.clone())
@@ -194,14 +197,24 @@ async fn handle_voice_state_update_inner(
         match bot_channel {
             Some(c) if c == channel_id => {
                 // User joined the channel the bot is already in — welcome them.
-                log::info!("auto_join: user {} joined bot's channel {}, welcoming", user_name, channel_id);
+                log::info!(
+                    "auto_join: user {} joined bot's channel {}, welcoming",
+                    user_name,
+                    channel_id
+                );
                 speak_welcome(ctx, data, guild_id, channel_id, &user_name).await;
             }
             Some(c) => {
                 // Bot is in a different channel. Only follow the user if the bot is
                 // otherwise alone — never abandon people currently in the channel.
-                if count_humans(ctx, guild_id, c) == 0 && has_permission(ctx, guild_id, channel_id).await {
-                    log::info!("auto_join: bot alone, switching from {} to {}", c, channel_id);
+                if count_humans(ctx, guild_id, c) == 0
+                    && has_permission(ctx, guild_id, channel_id).await
+                {
+                    log::info!(
+                        "auto_join: bot alone, switching from {} to {}",
+                        c,
+                        channel_id
+                    );
                     match switch_to(ctx, guild_id, c, channel_id).await {
                         Ok(()) => speak_welcome(ctx, data, guild_id, channel_id, &user_name).await,
                         Err(e) => log::warn!("auto_join: switch to {} failed: {}", channel_id, e),
@@ -211,7 +224,11 @@ async fn handle_voice_state_update_inner(
             None => {
                 // Bot disconnected — connect to the user's channel and greet them.
                 if has_permission(ctx, guild_id, channel_id).await {
-                    log::info!("auto_join: bot disconnected, joining {} for user {}", channel_id, user_name);
+                    log::info!(
+                        "auto_join: bot disconnected, joining {} for user {}",
+                        channel_id,
+                        user_name
+                    );
                     join_channel(ctx, guild_id, channel_id).await;
                     speak_welcome(ctx, data, guild_id, channel_id, &user_name).await;
                 }
@@ -226,7 +243,11 @@ async fn handle_voice_state_update_inner(
         if bot_channel == Some(left_channel) && data.goodbye_enabled {
             let user_name = resolve_user_name(ctx, new.user_id).await;
 
-            log::info!("auto_join: user {} left bot's channel {}, insulting", user_name, left_channel);
+            log::info!(
+                "auto_join: user {} left bot's channel {}, insulting",
+                user_name,
+                left_channel
+            );
             speak_goodbye(ctx, data, guild_id, left_channel, &user_name).await;
         }
     }
@@ -240,12 +261,17 @@ pub async fn idle_disconnect_loop(ctx: serenity::Context) {
     let mut alone_since: HashMap<u64, Instant> = HashMap::new();
 
     let mut ticker = tokio::time::interval(Duration::from_secs(10));
-    log::info!("auto_join: idle-disconnect loop started (timeout {}s)", timeout.as_secs());
+    log::info!(
+        "auto_join: idle-disconnect loop started (timeout {}s)",
+        timeout.as_secs()
+    );
 
     loop {
         ticker.tick().await;
 
-        let Some(manager) = songbird::get(&ctx).await else { continue };
+        let Some(manager) = songbird::get(&ctx).await else {
+            continue;
+        };
         // Songbird has its own GuildId type; convert to serenity's for the cache.
         let guild_ids: Vec<serenity::GuildId> = manager
             .iter()
@@ -253,7 +279,9 @@ pub async fn idle_disconnect_loop(ctx: serenity::Context) {
             .collect();
 
         for guild_id in guild_ids {
-            let Some(handler) = manager.get(guild_id) else { continue };
+            let Some(handler) = manager.get(guild_id) else {
+                continue;
+            };
 
             // Current channel (songbird ChannelId → serenity ChannelId for the cache).
             let current = handler
@@ -267,18 +295,28 @@ pub async fn idle_disconnect_loop(ctx: serenity::Context) {
             };
 
             if alone {
-                let entry = alone_since.entry(guild_id.get()).or_insert_with(Instant::now);
+                let entry = alone_since
+                    .entry(guild_id.get())
+                    .or_insert_with(Instant::now);
                 if entry.elapsed() >= timeout {
                     let mut h = handler.lock().await;
                     match h.leave().await {
                         Ok(()) => {
                             drop(h);
                             alone_since.remove(&guild_id.get());
-                            log::info!("auto_join: disconnected from guild {} after {}s alone", guild_id, timeout.as_secs());
+                            log::info!(
+                                "auto_join: disconnected from guild {} after {}s alone",
+                                guild_id,
+                                timeout.as_secs()
+                            );
                         }
                         Err(e) => {
                             // Keep the entry so the next cycle retries the leave.
-                            log::warn!("auto_join: leave failed for guild {}: {} (will retry next cycle)", guild_id, e);
+                            log::warn!(
+                                "auto_join: leave failed for guild {}: {} (will retry next cycle)",
+                                guild_id,
+                                e
+                            );
                         }
                     }
                 }
@@ -293,7 +331,12 @@ pub async fn idle_disconnect_loop(ctx: serenity::Context) {
 /// and joins it if the bot is disconnected and there are people talking.
 /// This catches the case where the bot was offline or restarted while
 /// people were already in a voice channel.
-pub async fn channel_scanner_loop(ctx: serenity::Context, shared: AutoJoinShared, db_pool: sqlx::SqlitePool, volume: crate::GuildVolumes) {
+pub async fn channel_scanner_loop(
+    ctx: serenity::Context,
+    shared: AutoJoinShared,
+    db_pool: sqlx::SqlitePool,
+    volume: crate::GuildVolumes,
+) {
     let http = ctx.http.clone();
     let cache = ctx.clone();
     let mut ticker = tokio::time::interval(Duration::from_secs(30));
@@ -306,7 +349,9 @@ pub async fn channel_scanner_loop(ctx: serenity::Context, shared: AutoJoinShared
         let bot_user_id = cache.cache.current_user().id;
 
         // Fetch the songbird manager once per tick instead of per guild.
-        let Some(manager) = songbird::get(&cache).await else { continue };
+        let Some(manager) = songbird::get(&cache).await else {
+            continue;
+        };
 
         // Iterate over all cached guilds
         for guild_id in cache.cache.guilds() {
@@ -316,7 +361,9 @@ pub async fn channel_scanner_loop(ctx: serenity::Context, shared: AutoJoinShared
             }
             // Step 1: collect channel/human info synchronously and drop the cache lock.
             let voice_channel_counts: Vec<_> = {
-                let Some(guild_data) = cache.cache.guild(guild_id) else { continue };
+                let Some(guild_data) = cache.cache.guild(guild_id) else {
+                    continue;
+                };
                 guild_data
                     .channels
                     .values()
@@ -360,24 +407,42 @@ pub async fn channel_scanner_loop(ctx: serenity::Context, shared: AutoJoinShared
                         #[allow(deprecated)]
                         match gc.permissions_for_user(&cache.cache, bot_user_id) {
                             Ok(p) if p.connect() && p.speak() => {
-                                log::info!("auto_join: scanner found {} humans in channel {}, joining...", human_count, channel_id);
+                                log::info!(
+                                    "auto_join: scanner found {} humans in channel {}, joining...",
+                                    human_count,
+                                    channel_id
+                                );
                                 let _ = manager.join(guild_id, channel_id).await;
                                 crate::voice_health::note_join(guild_id.get());
                                 log::info!("auto_join: scanner joined channel {}", channel_id);
                                 // The bot just barged in on its own — announce it.
-                                speak_here_i_am_impl(&cache, &shared, &db_pool, &volume, guild_id, channel_id).await;
+                                speak_here_i_am_impl(
+                                    &cache, &shared, &db_pool, &volume, guild_id, channel_id,
+                                )
+                                .await;
                             }
                             Ok(_) => {
-                                log::debug!("auto_join: scanner skipped channel {} (no permission)", channel_id);
+                                log::debug!(
+                                    "auto_join: scanner skipped channel {} (no permission)",
+                                    channel_id
+                                );
                             }
                             Err(e) => {
-                                log::warn!("auto_join: scanner permissions_for_user failed for {}: {}", channel_id, e);
+                                log::warn!(
+                                    "auto_join: scanner permissions_for_user failed for {}: {}",
+                                    channel_id,
+                                    e
+                                );
                             }
                         }
                     }
                     Ok(_) => {}
                     Err(e) => {
-                        log::warn!("auto_join: scanner failed to fetch channel {}: {}", channel_id, e);
+                        log::warn!(
+                            "auto_join: scanner failed to fetch channel {}: {}",
+                            channel_id,
+                            e
+                        );
                     }
                 }
             }
@@ -394,16 +459,21 @@ pub async fn current_bot_channel(
     let handler = manager.get(guild_id)?;
     let guard = handler.lock().await;
     // songbird::ChannelId → serenity::ChannelId (uses the underlying u64).
-    match guard.current_channel() {
-        Some(c) => Some(serenity::ChannelId::new(c.0.get())),
-        None => None,
-    }
+    guard
+        .current_channel()
+        .map(|c| serenity::ChannelId::new(c.0.get()))
 }
 
 /// Number of real humans present in a voice channel.
 /// Filters out the local bot itself AND any other Discord bot accounts.
-fn count_humans(ctx: &serenity::Context, guild_id: serenity::GuildId, channel_id: serenity::ChannelId) -> usize {
-    let Some(guild) = ctx.cache.guild(guild_id) else { return 0 };
+fn count_humans(
+    ctx: &serenity::Context,
+    guild_id: serenity::GuildId,
+    channel_id: serenity::ChannelId,
+) -> usize {
+    let Some(guild) = ctx.cache.guild(guild_id) else {
+        return 0;
+    };
     let bot_user_id = ctx.cache.current_user().id;
 
     guild
@@ -433,7 +503,10 @@ async fn has_permission(
     channel_id: serenity::ChannelId,
 ) -> bool {
     let Ok(channel) = channel_id.to_channel(ctx).await else {
-        log::warn!("auto_join: has_permission: failed to fetch channel {} (not found or no access)", channel_id);
+        log::warn!(
+            "auto_join: has_permission: failed to fetch channel {} (not found or no access)",
+            channel_id
+        );
         return false;
     };
     if let serenity::Channel::Guild(gc) = channel {
@@ -442,10 +515,19 @@ async fn has_permission(
             let can_connect = p.connect();
             let can_speak = p.speak();
             let can_view = p.view_channel();
-            log::debug!("auto_join: has_permission channel {} bot perms: view={} connect={} speak={}", channel_id, can_view, can_connect, can_speak);
+            log::debug!(
+                "auto_join: has_permission channel {} bot perms: view={} connect={} speak={}",
+                channel_id,
+                can_view,
+                can_connect,
+                can_speak
+            );
             return can_connect && can_speak;
         } else {
-            log::warn!("auto_join: has_permission: permissions_for_user failed for channel {}", channel_id);
+            log::warn!(
+                "auto_join: has_permission: permissions_for_user failed for channel {}",
+                channel_id
+            );
         }
     }
     false
@@ -515,10 +597,17 @@ pub async fn ensure_bot_in_channel(
         BotChannelAction::Switch => {
             let Some(current) = current else { return false };
             if !has_permission(ctx, guild_id, target).await {
-                log::warn!("auto_join: no connect/speak permission in channel {}", target);
+                log::warn!(
+                    "auto_join: no connect/speak permission in channel {}",
+                    target
+                );
                 return false;
             }
-            log::info!("auto_join: bot alone, switching from {} to {}", current, target);
+            log::info!(
+                "auto_join: bot alone, switching from {} to {}",
+                current,
+                target
+            );
             match switch_to(ctx, guild_id, current, target).await {
                 Ok(()) => current_bot_channel(ctx, guild_id).await == Some(target),
                 Err(e) => {
@@ -529,7 +618,10 @@ pub async fn ensure_bot_in_channel(
         }
         BotChannelAction::Join => {
             if !has_permission(ctx, guild_id, target).await {
-                log::warn!("auto_join: no connect/speak permission in channel {}", target);
+                log::warn!(
+                    "auto_join: no connect/speak permission in channel {}",
+                    target
+                );
                 return false;
             }
             log::info!("auto_join: bot disconnected, joining {} on demand", target);
@@ -546,12 +638,17 @@ pub async fn switch_to(
     _current: serenity::ChannelId,
     target: serenity::ChannelId,
 ) -> Result<(), String> {
-    let manager = songbird::get(ctx).await
+    let manager = songbird::get(ctx)
+        .await
         .ok_or_else(|| "Songbird not initialized".to_string())?;
     if let Some(handler) = manager.get(guild_id) {
         let mut h = handler.lock().await;
         if let Err(e) = h.leave().await {
-            log::warn!("auto_join: switch_to: leave failed for guild {}: {}", guild_id, e);
+            log::warn!(
+                "auto_join: switch_to: leave failed for guild {}: {}",
+                guild_id,
+                e
+            );
         }
         drop(h);
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -636,11 +733,25 @@ async fn speak_welcome(
                 // bot self-demutes/self-untimeouts and the user-set volume applies.
                 let path_for_cleanup = tts_result.file_path.clone();
                 let source = songbird::input::File::new(tts_result.file_path.clone());
-                let track = crate::play_with_volume(ctx, &mut h, source.into(), &data.volume, guild_id).await;
+                let track =
+                    crate::play_with_volume(ctx, &mut h, source.into(), &data.volume, guild_id)
+                        .await;
                 crate::attach_temp_cleanup(&track, &path_for_cleanup);
-                crate::register_track_meta(&track, phrase.clone(), "Google");
+                crate::register_track_meta_with_path(
+                    &track,
+                    phrase.clone(),
+                    "Google",
+                    &path_for_cleanup,
+                    guild_id,
+                );
                 let vol = crate::guild_volume(&data.volume, guild_id);
-                log::info!("auto_join: playing welcome for {} (effect: {}, volume: {}): {}", user_name, effect, vol, phrase);
+                log::info!(
+                    "auto_join: playing welcome for {} (effect: {}, volume: {}): {}",
+                    user_name,
+                    effect,
+                    vol,
+                    phrase
+                );
             }
         }
     }
@@ -714,7 +825,10 @@ async fn speak_here_i_am_impl(
             match llm::here_i_am(&db_sentences).await {
                 Ok(p) => p,
                 Err(e) => {
-                    log::warn!("auto_join: here_i_am LLM error, skipping announcement: {}", e);
+                    log::warn!(
+                        "auto_join: here_i_am LLM error, skipping announcement: {}",
+                        e
+                    );
                     return;
                 }
             }
@@ -748,9 +862,16 @@ async fn speak_here_i_am_impl(
                 // the bot self-demutes/self-untimeouts and the user-set volume applies.
                 let path_for_cleanup = tts_result.file_path.clone();
                 let source = songbird::input::File::new(tts_result.file_path.clone());
-                let track = crate::play_with_volume(ctx, &mut h, source.into(), volume, guild_id).await;
+                let track =
+                    crate::play_with_volume(ctx, &mut h, source.into(), volume, guild_id).await;
                 crate::attach_temp_cleanup(&track, &path_for_cleanup);
-                crate::register_track_meta(&track, phrase.clone(), "Google");
+                crate::register_track_meta_with_path(
+                    &track,
+                    phrase.clone(),
+                    "Google",
+                    &path_for_cleanup,
+                    guild_id,
+                );
                 let vol = crate::guild_volume(volume, guild_id);
                 log::info!("auto_join: playing here-i-am (volume: {}): {}", vol, phrase);
             }
@@ -825,11 +946,24 @@ async fn speak_goodbye(
                 // bot self-demutes/self-untimeouts and the user-set volume applies.
                 let path_for_cleanup = tts_result.file_path.clone();
                 let source = songbird::input::File::new(tts_result.file_path.clone());
-                let track = crate::play_with_volume(ctx, &mut h, source.into(), &data.volume, guild_id).await;
+                let track =
+                    crate::play_with_volume(ctx, &mut h, source.into(), &data.volume, guild_id)
+                        .await;
                 crate::attach_temp_cleanup(&track, &path_for_cleanup);
-                crate::register_track_meta(&track, phrase.clone(), "Google");
+                crate::register_track_meta_with_path(
+                    &track,
+                    phrase.clone(),
+                    "Google",
+                    &path_for_cleanup,
+                    guild_id,
+                );
                 let vol = crate::guild_volume(&data.volume, guild_id);
-                log::info!("auto_join: playing goodbye for {} (volume: {}): {}", user_name, vol, phrase);
+                log::info!(
+                    "auto_join: playing goodbye for {} (volume: {}): {}",
+                    user_name,
+                    vol,
+                    phrase
+                );
             }
         }
     }
@@ -844,9 +978,8 @@ pub fn temp_voice_lobby() -> Option<serenity::ChannelId> {
         .map(serenity::ChannelId::new)
 }
 
-static TEMP_VOICE_CHANNELS: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<u64, u64>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static TEMP_VOICE_CHANNELS: std::sync::LazyLock<std::sync::Mutex<HashMap<u64, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Handle join-to-create temporary voice channels. Spawned off the event
 /// handler so REST calls never stall the gateway.
@@ -881,7 +1014,9 @@ async fn handle_temp_voice_update_inner(
     // Joined the lobby: create a room and move the user into it.
     if new.channel_id == Some(lobby) && old_channel != Some(lobby) {
         let (display_name, parent_id) = {
-            let Some(guild) = ctx.cache.guild(guild_id) else { return };
+            let Some(guild) = ctx.cache.guild(guild_id) else {
+                return;
+            };
             let name = guild
                 .members
                 .get(&new.user_id)
@@ -936,7 +1071,10 @@ async fn handle_temp_voice_update_inner(
 
     // Left a temporary room: delete it once it is empty.
     if let Some(left) = old_channel {
-        let is_temp = TEMP_VOICE_CHANNELS.lock().unwrap().contains_key(&left.get());
+        let is_temp = TEMP_VOICE_CHANNELS
+            .lock()
+            .unwrap()
+            .contains_key(&left.get());
         if is_temp && new.channel_id != Some(left) {
             let ctx_clone = ctx.clone();
             tokio::spawn(async move {
@@ -950,10 +1088,7 @@ async fn handle_temp_voice_update_inner(
                             .filter(|vs| {
                                 vs.channel_id == Some(left)
                                     && vs.user_id != ctx_clone.cache.current_user().id
-                                    && !ctx_clone
-                                        .cache
-                                        .user(vs.user_id)
-                                        .is_some_and(|u| u.bot)
+                                    && !ctx_clone.cache.user(vs.user_id).is_some_and(|u| u.bot)
                             })
                             .count()
                             == 0
@@ -980,21 +1115,30 @@ mod channel_action_tests {
     #[test]
     fn stays_when_already_in_target() {
         let ch = ChannelId::new(10);
-        assert_eq!(plan_channel_action(Some(ch), ch, 3), BotChannelAction::AlreadyThere);
+        assert_eq!(
+            plan_channel_action(Some(ch), ch, 3),
+            BotChannelAction::AlreadyThere
+        );
     }
 
     #[test]
     fn skips_when_current_channel_has_humans() {
         let current = ChannelId::new(10);
         let target = ChannelId::new(20);
-        assert_eq!(plan_channel_action(Some(current), target, 1), BotChannelAction::SkipBusy);
+        assert_eq!(
+            plan_channel_action(Some(current), target, 1),
+            BotChannelAction::SkipBusy
+        );
     }
 
     #[test]
     fn switches_when_bot_is_alone() {
         let current = ChannelId::new(10);
         let target = ChannelId::new(20);
-        assert_eq!(plan_channel_action(Some(current), target, 0), BotChannelAction::Switch);
+        assert_eq!(
+            plan_channel_action(Some(current), target, 0),
+            BotChannelAction::Switch
+        );
     }
 
     #[test]

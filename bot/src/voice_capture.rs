@@ -60,7 +60,7 @@ impl RecordSink {
         // 2-channel interleaved; average pairs. Guard against odd lengths.
         let frames = pcm.len() / 2;
         samples.reserve(frames);
-        for frame in pcm.chunks_exact(2) {
+        for frame in pcm.as_chunks::<2>().0 {
             samples.push((frame[0] as f32 + frame[1] as f32) / 2.0 / 32768.0);
         }
     }
@@ -140,7 +140,8 @@ impl SongbirdEventHandler for SsrcTracker {
 /// window is over (handlers are removed right after anyway).
 pub struct ListenerHandler {
     /// Per-user mono sample buffers, one entry per speaking user.
-    pub sinks: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<DiscordUserId, Arc<RecordSink>>>>,
+    pub sinks:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<DiscordUserId, Arc<RecordSink>>>>,
     /// Shared SSRC -> UserId registry (maintained by SsrcTracker).
     pub ssrc_map: SsrcMap,
     /// Wall-clock end of the capture session.
@@ -157,19 +158,19 @@ impl SongbirdEventHandler for ListenerHandler {
             let map = self.ssrc_map.lock().unwrap();
             let mut sinks = self.sinks.lock().unwrap();
             for (ssrc, data) in tick.speaking.iter() {
-                let Some(user_id) = map.get(ssrc) else { continue };
+                let Some(user_id) = map.get(ssrc) else {
+                    continue;
+                };
                 if let Some(pcm) = &data.decoded_voice {
                     // Create the sink on the user's first audible tick — the
                     // set of speakers is unknown until someone talks.
-                    let sink = sinks
-                        .entry(*user_id)
-                        .or_insert_with(|| {
-                            Arc::new(RecordSink {
-                                samples: std::sync::Mutex::new(Vec::new()),
-                                done: AtomicBool::new(false),
-                                deadline: self.deadline,
-                            })
-                        });
+                    let sink = sinks.entry(*user_id).or_insert_with(|| {
+                        Arc::new(RecordSink {
+                            samples: std::sync::Mutex::new(Vec::new()),
+                            done: AtomicBool::new(false),
+                            deadline: self.deadline,
+                        })
+                    });
                     sink.push_tick(pcm);
                 }
             }
@@ -186,7 +187,12 @@ pub fn encode_samples_to_mp3(samples: &[f32], sample_rate: u32) -> Result<Vec<u8
     // did with Box::leak) leaks ~1MB per recording.
     let downsampled: Vec<f32>;
     let (rate, data): (u32, &[f32]) = if sample_rate == 48000 {
-        downsampled = samples.chunks_exact(2).map(|p| (p[0] + p[1]) * 0.5).collect();
+        downsampled = samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| (p[0] + p[1]) * 0.5)
+            .collect();
         (24000, &downsampled)
     } else {
         (sample_rate, samples)
@@ -264,12 +270,18 @@ pub async fn record_user_speech(
 
         handler.add_global_event(
             songbird::events::Event::Core(songbird::events::CoreEvent::SpeakingStateUpdate),
-            SsrcTracker { map: ssrc_map.clone() },
+            SsrcTracker {
+                map: ssrc_map.clone(),
+            },
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(max_secs);
         handler.add_global_event(
             songbird::events::Event::Core(songbird::events::CoreEvent::VoiceTick),
-            ListenerHandler { sinks: sinks.clone(), ssrc_map, deadline },
+            ListenerHandler {
+                sinks: sinks.clone(),
+                ssrc_map,
+                deadline,
+            },
         );
 
         // Release the Call guard while waiting — holding it for the whole
@@ -325,4 +337,3 @@ pub fn has_speech(samples: &[f32]) -> bool {
         .count();
     loud_secs as f32 * 0.1 >= 5.0
 }
-

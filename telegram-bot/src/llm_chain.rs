@@ -222,7 +222,10 @@ fn config() -> Config {
     // `.env` from the multi-endpoint era cannot send a key to a foreign host.
     let endpoints = list("LLM_ENDPOINTS");
     let keys = list("LLM_API_KEYS");
-    let chain: Vec<ChainItem> = list("LLM_MODELS").iter().filter_map(|s| chain_item(s)).collect();
+    let chain: Vec<ChainItem> = list("LLM_MODELS")
+        .iter()
+        .filter_map(|s| chain_item(s))
+        .collect();
     Config {
         base_url: endpoints
             .first()
@@ -444,7 +447,11 @@ pub async fn chat(req: ChatRequest<'_>) -> Result<String, String> {
                         id,
                         started.elapsed().as_millis(),
                         failure.message,
-                        if failure.fault { "" } else { " (not charged to the model)" }
+                        if failure.fault {
+                            ""
+                        } else {
+                            " (not charged to the model)"
+                        }
                     );
                     last_error = format!("{id}: {}", failure.message);
                 }
@@ -455,7 +462,9 @@ pub async fn chat(req: ChatRequest<'_>) -> Result<String, String> {
         }
     }
 
-    Err(format!("All models of the chain failed. Last error: {last_error}"))
+    Err(format!(
+        "All models of the chain failed. Last error: {last_error}"
+    ))
 }
 
 /// How many ids of this surface this question has already asked.
@@ -520,7 +529,7 @@ fn is_unfit_status(status: u16) -> bool {
 
 /// Statuses that are about the account behind a surface, not about a model.
 fn is_provider_refusal(status: u16) -> bool {
-    matches!(status, 401 | 402 | 403)
+    matches!(status, 401..=403)
 }
 
 fn preview(body: &str) -> String {
@@ -713,7 +722,9 @@ async fn once(
     // A JSON answer cut off in the middle cannot be parsed: the room was too
     // small, the model was not sick.
     if req.json && finish == "length" {
-        return Err(Failure::truncated("answer cut off: the JSON was incomplete"));
+        return Err(Failure::truncated(
+            "answer cut off: the JSON was incomplete",
+        ));
     }
 
     Ok(text)
@@ -893,9 +904,7 @@ async fn resolve_chain(cfg: &Config) -> Vec<Vec<String>> {
                         .is_some_and(|(until, _)| *until > now)
                 };
                 if resting {
-                    log::warn!(
-                        "llm_chain: {prefix}/* is resting after a provider-wide refusal"
-                    );
+                    log::warn!("llm_chain: {prefix}/* is resting after a provider-wide refusal");
                     continue;
                 }
                 let prefix_dot = format!("{prefix}/");

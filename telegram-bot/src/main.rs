@@ -17,11 +17,11 @@ mod tts;
 use std::env;
 use std::sync::Arc;
 
-use teloxide::prelude::*;
 use teloxide::net::Download as _;
+use teloxide::prelude::*;
 use teloxide::types::{
-    ChatId, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, KeyboardButton,
-    KeyboardMarkup, Message,
+    ChatId, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, KeyboardButton, KeyboardMarkup,
+    Message,
 };
 
 /// Shared application state, mirroring the Discord bot's `Data`.
@@ -29,7 +29,8 @@ struct AppState {
     db_pool: sqlx::SqlitePool,
     lang: lang::Lang,
     /// Per-chat conversation history for /ask, keyed by chat id.
-    conversations: std::sync::Mutex<std::collections::HashMap<String, Vec<llm::ConversationMessage>>>,
+    conversations:
+        std::sync::Mutex<std::collections::HashMap<String, Vec<llm::ConversationMessage>>>,
     /// Whether Telegram processing is enabled (TEL_ENABLED=true).
     enabled: bool,
     /// Allowlist of chat/group IDs the bot is allowed to operate in.
@@ -38,49 +39,56 @@ struct AppState {
     /// Dynamic bot display name fetched from Telegram at startup, used in
     /// LLM prompts instead of a hardcoded nickname.
     bot_name: String,
-    /// Short-lived tokens for the inline Play button, so the callback_data
-    /// stays within Telegram's 64-byte limit while the full sentence is
-    /// preserved server-side.
-    play_tokens: std::sync::Mutex<std::collections::HashMap<String, PlayTokenEntry>>,
 }
 
-struct PlayTokenEntry {
-    sentence: String,
-    created: std::time::Instant,
+const PLAY_TOKEN_TTL_SECS: i64 = 60 * 60;
+const PLAY_TOKEN_MAX: i64 = 1000;
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
-const PLAY_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-
-fn prune_play_tokens(
-    tokens: &mut std::collections::HashMap<String, PlayTokenEntry>,
-    now: std::time::Instant,
-) {
-    tokens.retain(|_, entry| now.duration_since(entry.created) < PLAY_TOKEN_TTL);
-}
-
-fn register_play_token(state: &AppState, sentence: &str) -> String {
+/// Persist a short-lived token for the inline Play button, so the
+/// callback_data stays within Telegram's 64-byte limit while the full sentence
+/// is preserved in SQLite across bot restarts.
+async fn register_play_token(state: &AppState, sentence: &str) -> String {
     let token = format!(
         "{:x}",
-        md5::compute(format!("{}:{}:{}", sentence, rand::random::<u64>(), rand::random::<u64>()))
+        md5::compute(format!(
+            "{}:{}:{}",
+            sentence,
+            rand::random::<u64>(),
+            rand::random::<u64>()
+        ))
     );
-    let now = std::time::Instant::now();
-    let mut tokens = state.play_tokens.lock().unwrap();
-    prune_play_tokens(&mut tokens, now);
-    tokens.insert(
-        token.clone(),
-        PlayTokenEntry {
-            sentence: sentence.to_string(),
-            created: now,
-        },
-    );
+    let now = unix_now();
+    if let Err(e) = database::save_play_token(
+        &state.db_pool,
+        &token,
+        sentence,
+        now,
+        now - PLAY_TOKEN_TTL_SECS,
+        PLAY_TOKEN_MAX,
+    )
+    .await
+    {
+        log::error!("telegram-bot: failed to persist play token: {}", e);
+    }
     token
 }
 
-fn resolve_play_token(state: &AppState, token: &str) -> Option<String> {
-    let now = std::time::Instant::now();
-    let mut tokens = state.play_tokens.lock().unwrap();
-    prune_play_tokens(&mut tokens, now);
-    tokens.get(token).map(|entry| entry.sentence.clone())
+async fn resolve_play_token(state: &AppState, token: &str) -> Option<String> {
+    let min_created_at = unix_now() - PLAY_TOKEN_TTL_SECS;
+    match database::resolve_play_token(&state.db_pool, token, min_created_at).await {
+        Ok(sentence) => sentence,
+        Err(e) => {
+            log::error!("telegram-bot: failed to resolve play token: {}", e);
+            None
+        }
+    }
 }
 
 /// Whether a chat is allowed by the optional TEL_ALLOWED_CHATS allowlist.
@@ -106,7 +114,10 @@ fn config_admin_id() -> Option<u64> {
 /// Whether the Telegram bot is enabled. When not "true", the process starts
 /// and stays idle (no polling, no processing) so the container stays healthy.
 fn config_enabled() -> bool {
-    env::var("TEL_ENABLED").unwrap_or_else(|_| "false".to_string()).to_lowercase() == "true"
+    env::var("TEL_ENABLED")
+        .unwrap_or_else(|_| "false".to_string())
+        .to_lowercase()
+        == "true"
 }
 
 /// Parse the `TEL_ALLOWED_CHATS` allowlist (comma-separated chat/group IDs).
@@ -140,11 +151,16 @@ async fn main() {
 
     // Initialize the shared database (WAL mode + busy timeout so both bots can
     // safely share the SQLite file without "database is locked" errors).
-    let db_url = env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:config/discord-bot.sqlite3".to_string());
-    tokio::fs::create_dir_all("config").await.expect("Failed to create config directory");
+    let db_url = env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "sqlite:config/discord-bot.sqlite3".to_string());
+    tokio::fs::create_dir_all("config")
+        .await
+        .expect("Failed to create config directory");
     let db_path = db_url.strip_prefix("sqlite:").unwrap_or(&db_url);
     if !tokio::fs::try_exists(db_path).await.unwrap_or(false) {
-        tokio::fs::File::create(db_path).await.expect("Failed to create database file");
+        tokio::fs::File::create(db_path)
+            .await
+            .expect("Failed to create database file");
     }
     let db_pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(5)
@@ -158,10 +174,14 @@ async fn main() {
         )
         .await
         .expect("Database connection failed");
-    database::init_db(&db_pool).await.expect("Database initialization failed");
+    database::init_db(&db_pool)
+        .await
+        .expect("Database initialization failed");
 
     if enabled {
-        database::populate_db_if_empty(&db_pool).await.expect("Database population failed");
+        database::populate_db_if_empty(&db_pool)
+            .await
+            .expect("Database population failed");
     }
 
     let allowed_chats = config_allowed_chats();
@@ -188,7 +208,10 @@ async fn main() {
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| me.first_name.clone()),
         Err(e) => {
-            log::warn!("telegram-bot: get_me failed, using fallback bot name: {}", e);
+            log::warn!(
+                "telegram-bot: get_me failed, using fallback bot name: {}",
+                e
+            );
             "Bot".to_string()
         }
     };
@@ -200,7 +223,6 @@ async fn main() {
         enabled,
         allowed_chats,
         bot_name,
-        play_tokens: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
 
     log::info!("LLM chain: {}", llm::describe());
@@ -243,11 +265,16 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
     // messages from the listed chat/group IDs are processed; everything else
     // is ignored silently.
     if !chat_allowed(&state, chat_id.0) {
-        log::debug!("telegram-bot: ignoring message from non-allowed chat {}", chat_id);
+        log::debug!(
+            "telegram-bot: ignoring message from non-allowed chat {}",
+            chat_id
+        );
         return Ok(());
     }
 
-    let Some(text) = msg.text() else { return Ok(()) };
+    let Some(text) = msg.text() else {
+        return Ok(());
+    };
     let text = text.trim();
 
     // The /buttons reply keyboard sends its button LABEL as a plain message
@@ -328,7 +355,10 @@ async fn cmd_buttons(bot: &Bot, chat_id: ChatId) {
     .resize_keyboard()
     .input_field_placeholder("…or just text me anything");
     let _ = bot
-        .send_message(chat_id, "Quick buttons ready! Tap one below, or just write me anything.")
+        .send_message(
+            chat_id,
+            "Quick buttons ready! Tap one below, or just write me anything.",
+        )
         .reply_markup(keyboard)
         .await;
 }
@@ -343,27 +373,32 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
     // Acknowledge immediately (dismisses the spinner).
     let _ = bot.answer_callback_query(q.id.clone()).await;
 
-    let Some(data) = q.data.as_deref() else { return Ok(()) };
-    let Some(msg) = q.regular_message() else { return Ok(()) };
+    let Some(data) = q.data.as_deref() else {
+        return Ok(());
+    };
+    let Some(msg) = q.regular_message() else {
+        return Ok(());
+    };
     let chat_id = msg.chat.id;
 
     // Callback queries must obey the same chat allowlist as messages.
     if !chat_allowed(&state, chat_id.0) {
-        log::debug!("telegram-bot: ignoring callback from non-allowed chat {}", chat_id);
+        log::debug!(
+            "telegram-bot: ignoring callback from non-allowed chat {}",
+            chat_id
+        );
         return Ok(());
     }
 
     if let Some(token) = data.strip_prefix("play:") {
-        match resolve_play_token(&state, token) {
+        match resolve_play_token(&state, token).await {
             Some(sentence) => {
                 log::info!("telegram-bot: play button pressed for a random sentence");
                 play_sentence(&bot, chat_id, &state, &sentence).await;
             }
             None => {
                 log::debug!("telegram-bot: play token expired or unknown");
-                let _ = bot
-                    .send_message(chat_id, &state.lang.file_expired)
-                    .await;
+                let _ = bot.send_message(chat_id, &state.lang.file_expired).await;
             }
         }
     }
@@ -410,7 +445,10 @@ fn parse_voice_effect(args: &str) -> (String, String, String) {
 
 /// Send an audio file to the chat.
 async fn send_audio(bot: &Bot, chat_id: ChatId, file_path: &str) {
-    if let Err(e) = bot.send_audio(chat_id, InputFile::file(file_path.to_string())).await {
+    if let Err(e) = bot
+        .send_audio(chat_id, InputFile::file(file_path.to_string()))
+        .await
+    {
         log::error!("telegram-bot: failed to send audio {}: {}", file_path, e);
     }
 }
@@ -492,7 +530,7 @@ async fn sample_from_message(bot: &Bot, msg: &Message) -> Option<Result<Vec<u8>,
     let (file, _name) = file_meta;
     if file.size != u32::MAX {
         let sz = file.size as usize;
-        if sz < MIN_VOICE_SAMPLE_BYTES || sz > MAX_VOICE_SAMPLE_BYTES {
+        if !(MIN_VOICE_SAMPLE_BYTES..=MAX_VOICE_SAMPLE_BYTES).contains(&sz) {
             return Some(Err("sample_size".to_string()));
         }
     }
@@ -500,7 +538,7 @@ async fn sample_from_message(bot: &Bot, msg: &Message) -> Option<Result<Vec<u8>,
         Ok(f) => {
             if f.size != u32::MAX {
                 let sz = f.size as usize;
-                if sz < MIN_VOICE_SAMPLE_BYTES || sz > MAX_VOICE_SAMPLE_BYTES {
+                if !(MIN_VOICE_SAMPLE_BYTES..=MAX_VOICE_SAMPLE_BYTES).contains(&sz) {
                     return Some(Err("sample_size".to_string()));
                 }
             }
@@ -582,13 +620,19 @@ async fn cmd_createvoice(bot: &Bot, msg: &Message, chat_id: ChatId, state: &AppS
                 .unwrap_or_default();
             match tts::create_cloned_voice(&name, &owner, &audio_b64).await {
                 Ok(()) => {
-                    let m = lang.vc_created.replacen("{}", &name, 1).replacen("{}", &name, 1);
+                    let m = lang
+                        .vc_created
+                        .replacen("{}", &name, 1)
+                        .replacen("{}", &name, 1);
                     let _ = bot.send_message(chat_id, m).await;
                 }
                 Err(e) => {
                     let m = if e.contains("already exists") {
                         lang.vc_exists.replacen("{}", &name, 1)
-                    } else if e.contains("could not decode") || e.contains("too short") || e.contains("between 4KB") {
+                    } else if e.contains("could not decode")
+                        || e.contains("too short")
+                        || e.contains("between 4KB")
+                    {
                         lang.vc_sample_invalid.clone()
                     } else if e.contains("invalid voice name") {
                         lang.vc_invalid_name.clone()
@@ -648,7 +692,9 @@ async fn cmd_deletevoice(bot: &Bot, msg: &Message, chat_id: ChatId, state: &AppS
         .or_else(|| voices.iter().find(|v| v.name == name));
     match voice {
         None => {
-            let _ = bot.send_message(chat_id, lang.vc_not_found.replacen("{}", &name, 1)).await;
+            let _ = bot
+                .send_message(chat_id, lang.vc_not_found.replacen("{}", &name, 1))
+                .await;
         }
         Some(v) => {
             if !is_admin && v.owner != requester_owner {
@@ -657,10 +703,14 @@ async fn cmd_deletevoice(bot: &Bot, msg: &Message, chat_id: ChatId, state: &AppS
             }
             match tts::delete_cloned_voice(&name, &v.owner).await {
                 Ok(()) => {
-                    let _ = bot.send_message(chat_id, lang.vc_deleted.replacen("{}", &name, 1)).await;
+                    let _ = bot
+                        .send_message(chat_id, lang.vc_deleted.replacen("{}", &name, 1))
+                        .await;
                 }
                 Err(e) => {
-                    let _ = bot.send_message(chat_id, lang.vc_error.replacen("{}", &e, 1)).await;
+                    let _ = bot
+                        .send_message(chat_id, lang.vc_error.replacen("{}", &e, 1))
+                        .await;
                 }
             }
         }
@@ -725,7 +775,9 @@ async fn cmd_speak(bot: &Bot, chat_id: ChatId, state: &AppState, args: &str) {
         }
         Err(e) => {
             log::error!("TTS generation failed: {}", e);
-            let _ = bot.send_message(chat_id, &state.lang.error_generating_audio).await;
+            let _ = bot
+                .send_message(chat_id, &state.lang.error_generating_audio)
+                .await;
         }
     }
 }
@@ -748,10 +800,18 @@ async fn cmd_random(bot: &Bot, chat_id: ChatId, state: &AppState, args: &str) {
         Ok(Some(s)) => s,
         Ok(None) => {
             if search_text.is_empty() {
-                let _ = bot.send_message(chat_id, &state.lang.no_sentences_found).await;
+                let _ = bot
+                    .send_message(chat_id, &state.lang.no_sentences_found)
+                    .await;
             } else {
                 let _ = bot
-                    .send_message(chat_id, state.lang.no_sentence_with_text.replacen("{}", &search_text, 1))
+                    .send_message(
+                        chat_id,
+                        state
+                            .lang
+                            .no_sentence_with_text
+                            .replacen("{}", &search_text, 1),
+                    )
                     .await;
             }
             return;
@@ -765,13 +825,16 @@ async fn cmd_random(bot: &Bot, chat_id: ChatId, state: &AppState, args: &str) {
 
     // Record that this sentence was spoken (increments usage_count).
     if let Err(e) = database::insert_sentence(&state.db_pool, &random_sentence).await {
-        log::error!("telegram-bot random: failed to record sentence usage: {}", e);
+        log::error!(
+            "telegram-bot random: failed to record sentence usage: {}",
+            e
+        );
     }
 
     // Send the text with an inline ▶️ Play button. The callback data carries
     // a short server-side token so it always stays under Telegram's 64-byte
     // limit and the full sentence is preserved for TTS.
-    let token = register_play_token(state, &random_sentence);
+    let token = register_play_token(state, &random_sentence).await;
     let callback_data = format!("play:{}", token);
     let keyboard = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
         "▶️ Play",
@@ -809,7 +872,9 @@ async fn play_sentence(bot: &Bot, chat_id: ChatId, state: &AppState, sentence: &
         }
         Err(e) => {
             log::error!("TTS generation failed (play button): {}", e);
-            let _ = bot.send_message(chat_id, &state.lang.error_generating_audio).await;
+            let _ = bot
+                .send_message(chat_id, &state.lang.error_generating_audio)
+                .await;
         }
     }
 }
@@ -854,9 +919,15 @@ async fn cmd_ask(state: &AppState, chat_id: &str, args: &str) -> String {
 
             {
                 let mut conversations = state.conversations.lock().unwrap();
-                let history = conversations.entry(chat_id.to_string()).or_insert_with(Vec::new);
-                history.push(llm::ConversationMessage { role: "user".to_string(), content: text.clone() });
-                history.push(llm::ConversationMessage { role: "assistant".to_string(), content: response.clone() });
+                let history = conversations.entry(chat_id.to_string()).or_default();
+                history.push(llm::ConversationMessage {
+                    role: "user".to_string(),
+                    content: text.clone(),
+                });
+                history.push(llm::ConversationMessage {
+                    role: "assistant".to_string(),
+                    content: response.clone(),
+                });
                 if history.len() > 20 {
                     let start = history.len() - 20;
                     history.drain(0..start);
@@ -916,7 +987,10 @@ async fn cmd_joke(state: &AppState) -> String {
             }
             match resp.json::<serde_json::Value>().await {
                 Ok(json) => {
-                    if json.get("error").is_some_and(|e| e.as_bool().unwrap_or(false)) {
+                    if json
+                        .get("error")
+                        .is_some_and(|e| e.as_bool().unwrap_or(false))
+                    {
                         return state.lang.joke_error.clone();
                     }
                     let setup = json.get("setup").and_then(|s| s.as_str()).unwrap_or("");
@@ -973,7 +1047,9 @@ async fn translate_joke_to_lang(joke: &str) -> String {
 }
 
 async fn cmd_stats(state: &AppState) -> String {
-    let db_stats = database::get_db_statistics(&state.db_pool).await.unwrap_or_else(|e| format!("Error: {}", e));
+    let db_stats = database::get_db_statistics(&state.db_pool)
+        .await
+        .unwrap_or_else(|e| format!("Error: {}", e));
 
     let cache_info = match tokio::fs::read_dir("audios").await {
         Ok(mut entries) => {
@@ -1010,20 +1086,39 @@ async fn cmd_stats(state: &AppState) -> String {
     format!(
         "{}\n\n🗄️ {}: {}\n🎵 {}: {}\n🤖 {}: {}",
         state.lang.stats_title,
-        state.lang.stats_database, db_stats,
-        state.lang.stats_cache, cache_info,
-        state.lang.stats_llm, llm_status,
+        state.lang.stats_database,
+        db_stats,
+        state.lang.stats_cache,
+        cache_info,
+        state.lang.stats_llm,
+        llm_status,
     )
 }
 
 async fn cmd_help(state: &AppState) -> String {
-    let voices = tts::AVAILABLE_VOICES.iter().map(|v| format!("`{}`", v)).collect::<Vec<_>>().join(", ");
-    let cloned_hint = if tts::voiceclone_configured() { " (cloned voices by name, see /myvoices; /random picks a random voice when none is given)" } else { "" };
-    let effects = crate::audio_effects::AVAILABLE_EFFECTS.iter().map(|e| format!("`{}`", e)).collect::<Vec<_>>().join(", ");
+    let voices = tts::AVAILABLE_VOICES
+        .iter()
+        .map(|v| format!("`{}`", v))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cloned_hint = if tts::voiceclone_configured() {
+        " (cloned voices by name, see /myvoices; /random picks a random voice when none is given)"
+    } else {
+        ""
+    };
+    let effects = crate::audio_effects::AVAILABLE_EFFECTS
+        .iter()
+        .map(|e| format!("`{}`", e))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "{}{}",
         state.lang.help_title,
-        state.lang.help_text.replacen("{}", &format!("{voices}{cloned_hint}"), 1).replacen("{}", &effects, 1),
+        state
+            .lang
+            .help_text
+            .replacen("{}", &format!("{voices}{cloned_hint}"), 1)
+            .replacen("{}", &effects, 1),
     )
 }
 #[cfg(test)]

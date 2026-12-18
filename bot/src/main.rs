@@ -1,12 +1,13 @@
-mod database;
-mod auto_join;
 mod audio_effects;
+mod auto_join;
+mod database;
 mod error;
 mod generator;
 mod http;
 mod lang;
 mod llm;
 mod llm_chain;
+mod metrics;
 mod soundboard;
 mod tts;
 
@@ -16,13 +17,13 @@ mod voice_health;
 mod voice_mute;
 mod voice_timeout;
 use error::{BotError, ErrorTracker};
+use image::GenericImageView;
 use poise::serenity_prelude as serenity;
 use poise::serenity_prelude::Mentionable;
 use rand::seq::SliceRandom;
+use songbird::SerenityInit;
 use std::env;
 use sysinfo::System;
-use songbird::SerenityInit;
-use image::GenericImageView;
 
 /// Records the moment the bot process started, used to report uptime in
 /// /stats. Initialized once at startup so it reflects real boot time rather
@@ -35,8 +36,7 @@ static BOOT_TIME: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock:
 static SYSTEM_STATS: std::sync::Mutex<Option<(f32, f32)>> = std::sync::Mutex::new(None);
 
 /// Per-guild playback volumes (guild id -> 0.0..=1.0), persisted in SQLite.
-pub type GuildVolumes =
-    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, f32>>>;
+pub type GuildVolumes = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, f32>>>;
 
 pub const DEFAULT_VOLUME: f32 = 1.0;
 
@@ -81,19 +81,17 @@ static TRACK_METAS: std::sync::LazyLock<std::sync::Mutex<TrackMetaStore>> =
 /// Insert/update metadata evicting only the oldest entry, never clearing the
 /// whole map (which would erase metadata for currently-playing/queued tracks).
 fn insert_track_meta(store: &mut TrackMetaStore, uuid: String, meta: TrackMeta) {
-    if store.entries.contains_key(&uuid) {
-        store.entries.insert(uuid, meta);
+    if store.entries.insert(uuid.clone(), meta).is_some() {
         return;
     }
-    while store.entries.len() >= MAX_TRACK_METAS {
+    while store.entries.len() > MAX_TRACK_METAS {
         if let Some(oldest) = store.order.pop_front() {
             store.entries.remove(&oldest);
         } else {
             break;
         }
     }
-    store.order.push_back(uuid.clone());
-    store.entries.insert(uuid, meta);
+    store.order.push_back(uuid);
 }
 
 pub fn register_track_meta(
@@ -121,6 +119,130 @@ pub fn track_meta(track: &songbird::tracks::TrackHandle) -> Option<TrackMeta> {
         .cloned()
 }
 
+/// Per-guild loop mode for the audio queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopMode {
+    Off,
+    Track,
+    Queue,
+}
+
+impl LoopMode {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "track" | "song" => Some(Self::Track),
+            "queue" | "all" => Some(Self::Queue),
+            _ => None,
+        }
+    }
+}
+
+static LOOP_MODES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, LoopMode>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+static LOOPED_TRACK_PATHS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+static VOICE_RUNTIME_CTX: std::sync::OnceLock<serenity::Context> = std::sync::OnceLock::new();
+static VOICE_RUNTIME_VOLUME: std::sync::OnceLock<GuildVolumes> = std::sync::OnceLock::new();
+
+pub fn guild_loop_mode(guild_id: serenity::GuildId) -> LoopMode {
+    LOOP_MODES
+        .lock()
+        .unwrap()
+        .get(&guild_id.get())
+        .copied()
+        .unwrap_or(LoopMode::Off)
+}
+
+pub fn set_guild_loop_mode(guild_id: serenity::GuildId, mode: LoopMode) {
+    LOOP_MODES.lock().unwrap().insert(guild_id.get(), mode);
+    if mode != LoopMode::Queue {
+        LOOPED_TRACK_PATHS.lock().unwrap().clear();
+    }
+}
+
+fn path_is_looped(path: &str) -> bool {
+    LOOPED_TRACK_PATHS.lock().unwrap().contains(path)
+}
+
+/// Re-enqueue the finished track at the back of the queue while the guild is
+/// in queue-loop mode, so the whole queue repeats indefinitely.
+struct QueueLoopOnEnd {
+    guild_id: u64,
+    path: String,
+}
+
+#[async_trait::async_trait]
+impl songbird::events::EventHandler for QueueLoopOnEnd {
+    async fn act(
+        &self,
+        ctx: &songbird::events::EventContext<'_>,
+    ) -> Option<songbird::events::Event> {
+        if let songbird::events::EventContext::Track(tracks) = ctx {
+            if let Some((state, _)) = tracks.first() {
+                if state.playing == songbird::tracks::PlayMode::Stop {
+                    return Some(songbird::events::Event::Cancel);
+                }
+            }
+        }
+        let guild_id = serenity::GuildId::new(self.guild_id);
+        if guild_loop_mode(guild_id) != LoopMode::Queue {
+            return Some(songbird::events::Event::Cancel);
+        }
+        let Some(runtime_ctx) = VOICE_RUNTIME_CTX.get().cloned() else {
+            return Some(songbird::events::Event::Cancel);
+        };
+        let Some(volume) = VOICE_RUNTIME_VOLUME.get().cloned() else {
+            return Some(songbird::events::Event::Cancel);
+        };
+        let path = self.path.clone();
+        LOOPED_TRACK_PATHS.lock().unwrap().insert(path.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            if guild_loop_mode(guild_id) != LoopMode::Queue {
+                return;
+            }
+            let Some(manager) = songbird::get(&runtime_ctx).await else {
+                return;
+            };
+            let Some(handler_lock) = manager.get(guild_id) else {
+                return;
+            };
+            let mut handler = handler_lock.lock().await;
+            let source = songbird::input::File::new(path.clone());
+            let track =
+                enqueue_with_volume(&runtime_ctx, &mut handler, source.into(), &volume, guild_id)
+                    .await;
+            register_track_meta_with_path(&track, playback_title(&path), "Loop", &path, guild_id);
+            log::debug!("loop queue: re-enqueued {}", path);
+        });
+        Some(songbird::events::Event::Cancel)
+    }
+}
+
+/// Register track metadata and attach the queue-loop handler for local files.
+pub fn register_track_meta_with_path(
+    track: &songbird::tracks::TrackHandle,
+    title: impl Into<String>,
+    artist: impl Into<String>,
+    path: &str,
+    guild_id: serenity::GuildId,
+) {
+    register_track_meta(track, title, artist);
+    if is_temp_audio_path(path) || path.starts_with("audios/") || path.contains("/soundboard/") {
+        let _ = track.add_event(
+            songbird::events::Event::Track(songbird::events::TrackEvent::End),
+            QueueLoopOnEnd {
+                guild_id: guild_id.get(),
+                path: path.to_string(),
+            },
+        );
+    }
+}
+
 /// Remove a temporary audio file when its track ends (or errors) only if no
 /// active Play button still references it. Keeping the file alive while a Play
 /// token exists lets the replay button work after the first playback; the token
@@ -133,7 +255,14 @@ async fn cleanup_temp_audio_if_unreferenced(path: &str) {
         return;
     }
     if path_has_active_play_token(path) {
-        log::debug!("cleanup: keeping temporary audio {} for active Play token", path);
+        log::debug!(
+            "cleanup: keeping temporary audio {} for active Play token",
+            path
+        );
+        return;
+    }
+    if path_is_looped(path) {
+        log::debug!("cleanup: keeping temporary audio {} for queue loop", path);
         return;
     }
     match tokio::fs::remove_file(path).await {
@@ -236,9 +365,7 @@ async fn cleanup_dir_by_age(root: &std::path::Path, max_age: std::time::Duration
             if !meta.is_file() {
                 continue;
             }
-            let modified = meta
-                .modified()
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
             let age = std::time::SystemTime::now()
                 .duration_since(modified)
                 .unwrap_or_default();
@@ -259,10 +386,7 @@ async fn cleanup_dir_by_age(root: &std::path::Path, max_age: std::time::Duration
 
 /// Enforce an optional age limit and file-count cap on `audios/` without
 /// touching files currently referenced by a Play token.
-async fn cleanup_audio_cache_once(
-    max_age: Option<std::time::Duration>,
-    max_files: usize,
-) -> usize {
+async fn cleanup_audio_cache_once(max_age: Option<std::time::Duration>, max_files: usize) -> usize {
     let mut removed = 0usize;
     if let Some(max_age) = max_age {
         removed += cleanup_dir_by_age(std::path::Path::new("audios"), max_age).await;
@@ -321,16 +445,17 @@ async fn cleanup_orphan_files_loop() {
             .map(|m| m.is_dir())
             .unwrap_or(false)
         {
-            let removed = cleanup_dir_by_age(
-                std::path::Path::new(&temp_dir),
-                temp_max_age(),
-            )
-            .await;
+            let removed = cleanup_dir_by_age(std::path::Path::new(&temp_dir), temp_max_age()).await;
             if removed > 0 {
-                log::info!("cleanup: removed {} orphan temp file(s) from {}", removed, temp_dir);
+                log::info!(
+                    "cleanup: removed {} orphan temp file(s) from {}",
+                    removed,
+                    temp_dir
+                );
             }
         }
-        let removed_audio = cleanup_audio_cache_once(audio_cache_max_age(), audio_cache_max_files()).await;
+        let removed_audio =
+            cleanup_audio_cache_once(audio_cache_max_age(), audio_cache_max_files()).await;
         if removed_audio > 0 {
             log::info!("cleanup: removed {} old audio cache file(s)", removed_audio);
         }
@@ -446,7 +571,9 @@ fn playback_components(path: &str) -> Vec<serenity::CreateActionRow> {
 }
 
 /// Wait up to ~2.5s for the voice connection to become active.
-async fn wait_for_voice_connection(handler_lock: &std::sync::Arc<tokio::sync::Mutex<songbird::Call>>) -> bool {
+async fn wait_for_voice_connection(
+    handler_lock: &std::sync::Arc<tokio::sync::Mutex<songbird::Call>>,
+) -> bool {
     for _ in 0..5 {
         let handler = handler_lock.lock().await;
         if handler.current_channel().is_some() {
@@ -469,10 +596,12 @@ async fn play_audio_with_ffmpeg_pipe(
     log::info!("play_audio_with_ffmpeg_pipe: playing {}", file_path);
 
     let guild_id = ctx.guild_id().unwrap();
-    let manager = songbird::get(ctx.serenity_context()).await
+    let manager = songbird::get(ctx.serenity_context())
+        .await
         .ok_or("Songbird not registered")?;
 
-    let handler_lock = manager.get(guild_id)
+    let handler_lock = manager
+        .get(guild_id)
         .ok_or("No voice handler found for guild")?;
     let mut handler = handler_lock.lock().await;
 
@@ -484,13 +613,26 @@ async fn play_audio_with_ffmpeg_pipe(
     // Create the audio source only after confirming the bot is connected,
     // so we don't open a file handle that's immediately dropped on error.
     let source = songbird::input::File::new(file_path.to_string());
-    let track = play_with_volume(ctx.serenity_context(), &mut handler, source.into(), &ctx.data().volume, guild_id).await;
+    let track = play_with_volume(
+        ctx.serenity_context(),
+        &mut handler,
+        source.into(),
+        &ctx.data().volume,
+        guild_id,
+    )
+    .await;
     attach_temp_cleanup(&track, file_path);
     let title = std::path::Path::new(file_path)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("Audio");
-    register_track_meta(&track, title.to_string(), "Custom Audio");
+    register_track_meta_with_path(
+        &track,
+        title.to_string(),
+        "Custom Audio",
+        file_path,
+        guild_id,
+    );
     log::info!("Audio playback started for guild {}", guild_id);
     Ok(())
 }
@@ -526,22 +668,11 @@ fn validate_image_bytes(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
 
 #[derive(Debug)]
 // Data stored in the bot's context
-/// A single message in the conversation history.
-#[derive(Clone)]
-pub struct ConversationMessage {
-    role: String,      // "user" or "assistant"
-    content: String,
-}
-
 pub struct Data {
     pub db_pool: sqlx::SqlitePool,
     pub lang: lang::Lang,
     pub error_tracker: ErrorTracker,
     pub volume: GuildVolumes,
-    /// Per-guild conversation history for /ask. Stores the last N messages
-    /// so the LLM can have a back-and-forth conversation instead of one-off
-    /// questions. Keyed by guild ID.
-    pub conversations: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, Vec<ConversationMessage>>>>,
     /// Whether the bot automatically joins voice channels when a user joins
     /// (and switches/leaves according to the auto-join rules). Config: AUTO_JOIN_VOICE.
     pub auto_join_enabled: bool,
@@ -558,13 +689,17 @@ pub struct Data {
     /// Per-channel timestamp of the last spoken welcome phrase, used to throttle
     /// so multiple rapid joins don't trigger an LLM call each time. Keyed by
     /// channel id so different channels get independent throttling.
-    pub last_welcome: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>>,
+    pub last_welcome:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>>,
     /// Per-channel timestamp of the last spoken goodbye phrase. Same throttling
     /// rationale as `last_welcome`.
-    pub last_goodbye: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>>,
+    pub last_goodbye:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>>,
     /// Active /soundboard sessions keyed by a short session id, so the
     /// pagination/play component buttons can resolve the stored search results.
-    pub soundboard_sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, soundboard::SoundboardSession>>>,
+    pub soundboard_sessions: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, soundboard::SoundboardSession>>,
+    >,
     /// Channel where every bot command invocation is logged. Config: COMMAND_LOG_CHANNEL_ID.
     pub command_log_channel_id: Option<serenity::ChannelId>,
 }
@@ -582,24 +717,28 @@ async fn update_presence_from_steam(ctx: &serenity::Context) -> bool {
     let url = "https://steamspy.com/api.php?request=top100in2weeks";
     let client = crate::http::client_with_timeout(10);
     match client.get(url).send().await {
-        Ok(resp) => {
-            match resp.json::<serde_json::Value>().await {
-                Ok(json) => {
-                    if let Some(obj) = json.as_object() {
-                        let games: Vec<String> = obj.values().filter_map(|v| v["name"].as_str().map(|s| s.to_string())).collect();
-                        if let Some(game) = games.choose(&mut rand::thread_rng()) {
-                            log::info!("change_presence_loop - setting game: {}", game);
-                            let activity = serenity::ActivityData::playing(game.clone());
-                            ctx.set_activity(Some(activity));
-                            return true;
-                        }
-                        log::warn!("change_presence_loop - SteamSpy returned no games");
+        Ok(resp) => match resp.json::<serde_json::Value>().await {
+            Ok(json) => {
+                if let Some(obj) = json.as_object() {
+                    let games: Vec<String> = obj
+                        .values()
+                        .filter_map(|v| v["name"].as_str().map(|s| s.to_string()))
+                        .collect();
+                    if let Some(game) = games.choose(&mut rand::thread_rng()) {
+                        log::info!("change_presence_loop - setting game: {}", game);
+                        let activity = serenity::ActivityData::playing(game.clone());
+                        ctx.set_activity(Some(activity));
+                        return true;
                     }
+                    log::warn!("change_presence_loop - SteamSpy returned no games");
                 }
-                Err(e) => log::error!("change_presence_loop - failed to parse JSON: {}", e),
             }
-        }
-        Err(e) => log::error!("change_presence_loop - failed to fetch from steamspy: {}", e),
+            Err(e) => log::error!("change_presence_loop - failed to parse JSON: {}", e),
+        },
+        Err(e) => log::error!(
+            "change_presence_loop - failed to fetch from steamspy: {}",
+            e
+        ),
     }
     false
 }
@@ -640,14 +779,22 @@ async fn sample_system_stats_loop() {
         let cpu = sys.global_cpu_info().cpu_usage();
         let total = sys.total_memory();
         let used = sys.used_memory();
-        let ram = if total > 0 { (used as f64 / total as f64) * 100.0 } else { 0.0 };
+        let ram = if total > 0 {
+            (used as f64 / total as f64) * 100.0
+        } else {
+            0.0
+        };
         *SYSTEM_STATS.lock().unwrap() = Some((cpu, ram as f32));
     }
 }
 
 async fn get_queue_message(lang: &lang::Lang) -> String {
     let (cpu_usage, ram_usage) = SYSTEM_STATS.lock().unwrap().unwrap_or((0.0, 0.0));
-    log::debug!("get_queue_message: CPU {:.1}%, RAM {:.2}%", cpu_usage, ram_usage);
+    log::debug!(
+        "get_queue_message: CPU {:.1}%, RAM {:.2}%",
+        cpu_usage,
+        ram_usage
+    );
 
     // Format comprehensive queue message with all metrics for user visibility (like Python's get_queue_message)
     lang.queue_overload
@@ -662,16 +809,28 @@ async fn check_permissions(ctx: Context<'_>) -> Result<(), Error> {
     }
     let channel_id = {
         let guild = ctx.guild().ok_or(lang.guild_not_found.as_str())?;
-        guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id).ok_or(lang.must_be_in_voice.as_str())?
+        guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|vs| vs.channel_id)
+            .ok_or(lang.must_be_in_voice.as_str())?
     };
-    log::debug!("check_permissions: user {} in channel {}", ctx.author().id, channel_id);
-    
+    log::debug!(
+        "check_permissions: user {} in channel {}",
+        ctx.author().id,
+        channel_id
+    );
+
     let channel = channel_id.to_channel(ctx.http()).await?;
     if let serenity::Channel::Guild(guild_channel) = channel {
         #[allow(deprecated)]
-        let perms = guild_channel.permissions_for_user(ctx.cache(), ctx.cache().current_user().id)?;
+        let perms =
+            guild_channel.permissions_for_user(ctx.cache(), ctx.cache().current_user().id)?;
         if !perms.speak() || !perms.connect() {
-            log::warn!("check_permissions: bot lacks speak/connect permission in channel {}", channel_id);
+            log::warn!(
+                "check_permissions: bot lacks speak/connect permission in channel {}",
+                channel_id
+            );
             return Err(lang.user_no_permission.as_str().into());
         }
     }
@@ -686,16 +845,28 @@ async fn check_speak_permission(ctx: Context<'_>) -> Result<(), Error> {
     }
     let channel_id = {
         let guild = ctx.guild().ok_or(lang.guild_not_found.as_str())?;
-        guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id).ok_or(lang.must_be_in_voice.as_str())?
+        guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|vs| vs.channel_id)
+            .ok_or(lang.must_be_in_voice.as_str())?
     };
-    log::debug!("check_speak_permission: user {} in channel {}", ctx.author().id, channel_id);
+    log::debug!(
+        "check_speak_permission: user {} in channel {}",
+        ctx.author().id,
+        channel_id
+    );
 
     let channel = channel_id.to_channel(ctx.http()).await?;
     if let serenity::Channel::Guild(guild_channel) = channel {
         #[allow(deprecated)]
-        let perms = guild_channel.permissions_for_user(ctx.cache(), ctx.cache().current_user().id)?;
+        let perms =
+            guild_channel.permissions_for_user(ctx.cache(), ctx.cache().current_user().id)?;
         if !perms.speak() {
-            log::warn!("check_speak_permission: bot lacks speak permission in channel {}", channel_id);
+            log::warn!(
+                "check_speak_permission: bot lacks speak permission in channel {}",
+                channel_id
+            );
             return Err(lang.user_no_permission.as_str().into());
         }
     }
@@ -724,7 +895,10 @@ async fn reply_error(ctx: Context<'_>, message: impl Into<String>) {
 async fn reply_edit(ctx: Context<'_>, reply: &poise::ReplyHandle<'_>, message: impl Into<String>) {
     let msg = message.into();
     if let Err(e) = reply
-        .edit(ctx, poise::CreateReply::default().content(msg).ephemeral(true))
+        .edit(
+            ctx,
+            poise::CreateReply::default().content(msg).ephemeral(true),
+        )
         .await
     {
         let e_str = e.to_string();
@@ -773,16 +947,19 @@ pub async fn refresh_voice_if_stale(
     if !voice_health::needs_refresh(guild_id.get()) {
         return false;
     }
-    let idle = manager
-        .get(guild_id)
-        .is_some_and(|h| h.try_lock().map(|g| g.queue().current().is_none()).unwrap_or(false));
+    let idle = manager.get(guild_id).is_some_and(|h| {
+        h.try_lock()
+            .map(|g| g.queue().current().is_none())
+            .unwrap_or(false)
+    });
     if !idle {
         return false;
     }
 
     log::warn!(
         "voice: recycling stale session in guild {} (channel {}) before playback",
-        guild_id, channel_id
+        guild_id,
+        channel_id
     );
     match tokio::time::timeout(std::time::Duration::from_secs(8), manager.remove(guild_id)).await {
         Ok(Ok(())) => {}
@@ -868,7 +1045,8 @@ async fn connect_bot_by_voice_client(
     let guild_id = ctx
         .guild_id()
         .ok_or_else(|| VoiceConnectError::Failed(ctx.data().lang.guild_not_found.clone()))?;
-    let manager = songbird::get(ctx.serenity_context()).await
+    let manager = songbird::get(ctx.serenity_context())
+        .await
         .ok_or_else(|| VoiceConnectError::Failed("Songbird not registered".to_string()))?;
 
     // Check if the bot has speak permission in the target channel (like Python's connect_bot_by_voice_client)
@@ -882,7 +1060,10 @@ async fn connect_bot_by_voice_client(
             .permissions_for_user(ctx.cache(), ctx.cache().current_user().id)
             .map_err(|e| VoiceConnectError::Failed(e.to_string()))?;
         if !perms.speak() {
-            log::warn!("connect_bot_by_voice_client: bot lacks speak permission in channel {}", channel_id);
+            log::warn!(
+                "connect_bot_by_voice_client: bot lacks speak permission in channel {}",
+                channel_id
+            );
             return Err(VoiceConnectError::Failed(ctx.data().lang.disagio.clone()));
         }
     }
@@ -918,7 +1099,12 @@ async fn connect_bot_by_voice_client(
                 }
             };
 
-            match decide_voice_connect(Some(bot_channel), channel_id.get(), is_playing, member_in_bot_channel) {
+            match decide_voice_connect(
+                Some(bot_channel),
+                channel_id.get(),
+                is_playing,
+                member_in_bot_channel,
+            ) {
                 VoiceConnectDecision::AlreadyInTarget => {
                     // Bot is already in the target channel. It may still be a zombie
                     // session (dead voice websocket), so recycle it if stale before
@@ -926,7 +1112,10 @@ async fn connect_bot_by_voice_client(
                     if refresh_voice_if_stale(&manager, guild_id, channel_id).await {
                         return Ok(());
                     }
-                    log::info!("connect_bot_by_voice_client: bot already in channel {}", channel_id);
+                    log::info!(
+                        "connect_bot_by_voice_client: bot already in channel {}",
+                        channel_id
+                    );
                     return Ok(());
                 }
                 VoiceConnectDecision::KeepCurrent => {
@@ -941,10 +1130,15 @@ async fn connect_bot_by_voice_client(
                         "connect_bot_by_voice_client: bot is playing in channel {} (requested {}), refusing to interrupt",
                         bot_channel, channel_id
                     );
-                    return Err(VoiceConnectError::BotBusy(ctx.data().lang.bot_busy_other_channel.clone()));
+                    return Err(VoiceConnectError::BotBusy(
+                        ctx.data().lang.bot_busy_other_channel.clone(),
+                    ));
                 }
                 VoiceConnectDecision::Connect => {
-                    log::info!("connect_bot_by_voice_client: leaving current channel to join {}", channel_id);
+                    log::info!(
+                        "connect_bot_by_voice_client: leaving current channel to join {}",
+                        channel_id
+                    );
                     {
                         let mut handler = handler_lock.lock().await;
                         let _ = handler.leave().await;
@@ -955,7 +1149,10 @@ async fn connect_bot_by_voice_client(
         }
     }
 
-    log::info!("connect_bot_by_voice_client: joining channel {}", channel_id);
+    log::info!(
+        "connect_bot_by_voice_client: joining channel {}",
+        channel_id
+    );
     let _handler_lock = manager
         .join(guild_id, channel_id)
         .await
@@ -978,7 +1175,9 @@ async fn connect_for_playback(
         Err(e) => {
             log::warn!(
                 "connect_for_playback: cannot connect for user {} in channel {}: {}",
-                ctx.author().id, channel_id, e
+                ctx.author().id,
+                channel_id,
+                e
             );
             ctx.send(
                 poise::CreateReply::default()
@@ -991,10 +1190,7 @@ async fn connect_for_playback(
     }
 }
 
-async fn voice_autocomplete(
-    _ctx: Context<'_>,
-    current: &str,
-) -> Vec<serenity::AutocompleteChoice> {
+async fn voice_autocomplete(_ctx: Context<'_>, current: &str) -> Vec<serenity::AutocompleteChoice> {
     // Built-ins first, then cloned voices. Clones are ALWAYS offered in the
     // picker under their PLAIN name (filtered by what the user typed):
     // selecting one is an explicit opt-in, so /random and every
@@ -1011,7 +1207,10 @@ async fn voice_autocomplete(
         .collect();
     for v in builtin {
         if v.to_lowercase().contains(&cur) {
-            choices.push(serenity::AutocompleteChoice::new(v.to_string(), v.to_string()));
+            choices.push(serenity::AutocompleteChoice::new(
+                v.to_string(),
+                v.to_string(),
+            ));
         }
     }
     if let Ok(voices) = tts::list_cloned_voices().await {
@@ -1020,7 +1219,10 @@ async fn voice_autocomplete(
                 break;
             }
             if cur.is_empty() || v.name.to_lowercase().contains(&cur) {
-                choices.push(serenity::AutocompleteChoice::new(v.name.clone(), v.name.clone()));
+                choices.push(serenity::AutocompleteChoice::new(
+                    v.name.clone(),
+                    v.name.clone(),
+                ));
             }
         }
     }
@@ -1047,9 +1249,17 @@ pub async fn play_with_volume(
     crate::voice_mute::ensure_bot_not_muted(ctx, guild_id).await;
     crate::voice_timeout::ensure_bot_not_timed_out(ctx, guild_id).await;
     let track_handle = handler.play_only(source.into());
-    // Apply the guild's stored volume level to the new track
+    // Apply the guild's stored volume level and loop policy to the new track.
     let vol = guild_volume(volume, guild_id);
     let _ = track_handle.set_volume(vol);
+    match guild_loop_mode(guild_id) {
+        LoopMode::Track => {
+            let _ = track_handle.enable_loop();
+        }
+        LoopMode::Off | LoopMode::Queue => {
+            let _ = track_handle.disable_loop();
+        }
+    }
     track_handle
 }
 
@@ -1068,6 +1278,9 @@ pub async fn enqueue_with_volume(
     let track_handle = handler.enqueue(source.into()).await;
     let vol = guild_volume(volume, guild_id);
     let _ = track_handle.set_volume(vol);
+    if guild_loop_mode(guild_id) == LoopMode::Track {
+        let _ = track_handle.enable_loop();
+    }
     track_handle
 }
 
@@ -1093,15 +1306,21 @@ async fn join(ctx: Context<'_>) -> Result<(), Error> {
         reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
         return Ok(());
     };
-    log::info!("[GUILDID : {}] join command invoked by user {}", guild_id, ctx.author().id);
+    log::info!(
+        "[GUILDID : {}] join command invoked by user {}",
+        guild_id,
+        ctx.author().id
+    );
     if let Err(e) = check_permissions(ctx).await {
         reply_error(ctx, e.to_string()).await;
         return Ok(());
     }
-    let Some(channel_id) = ctx
-        .guild()
-        .and_then(|guild| guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id))
-    else {
+    let Some(channel_id) = ctx.guild().and_then(|guild| {
+        guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|vs| vs.channel_id)
+    }) else {
         reply_error(ctx, ctx.data().lang.must_be_in_voice.clone()).await;
         return Ok(());
     };
@@ -1113,31 +1332,45 @@ async fn join(ctx: Context<'_>) -> Result<(), Error> {
             // connect_bot_by_voice_client may keep the bot in a different
             // channel (e.g. it was playing, or the member was already in
             // the bot's channel), so we must verify the actual channel.
-            let manager = songbird::get(ctx.serenity_context()).await
+            let manager = songbird::get(ctx.serenity_context())
+                .await
                 .ok_or("Songbird not registered")?;
-            let bot_in_user_channel = manager.get(guild_id)
-                .is_some_and(|h| {
-                    h.try_lock()
-                        .ok()
-                        .is_some_and(|guard| {
-                            guard.current_channel()
-                                .is_some_and(|c| c.0.get() == channel_id.get())
-                        })
-                });
+            let bot_in_user_channel = manager.get(guild_id).is_some_and(|h| {
+                h.try_lock().ok().is_some_and(|guard| {
+                    guard
+                        .current_channel()
+                        .is_some_and(|c| c.0.get() == channel_id.get())
+                })
+            });
 
             let message = if bot_in_user_channel {
-                ctx.data().lang.join_success_to_self.replacen("{}", &ctx.author().id.mention().to_string(), 1)
+                ctx.data().lang.join_success_to_self.replacen(
+                    "{}",
+                    &ctx.author().id.mention().to_string(),
+                    1,
+                )
             } else {
                 ctx.data().lang.join_success.clone()
             };
-            ctx.send(poise::CreateReply::default().content(&message).ephemeral(true)).await?;
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(&message)
+                    .ephemeral(true),
+            )
+            .await?;
 
             // The bot just entered the channel — announce its arrival with an
             // arrogant/insulting phrase (skipped when disabled, throttled, or
             // when the LLM misbehaves; and never announced twice when the bot
             // was already in the user's channel).
             if bot_in_user_channel {
-                auto_join::speak_here_i_am(ctx.serenity_context(), ctx.data(), guild_id, channel_id).await;
+                auto_join::speak_here_i_am(
+                    ctx.serenity_context(),
+                    ctx.data(),
+                    guild_id,
+                    channel_id,
+                )
+                .await;
             }
         }
         Err(e) => {
@@ -1146,7 +1379,8 @@ async fn join(ctx: Context<'_>) -> Result<(), Error> {
                 VoiceConnectError::BotBusy(m) => m.clone(),
                 VoiceConnectError::Failed(_) => ctx.data().lang.join_error.clone(),
             };
-            ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await?;
+            ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+                .await?;
         }
     }
     Ok(())
@@ -1159,22 +1393,37 @@ async fn leave(ctx: Context<'_>) -> Result<(), Error> {
         reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
         return Ok(());
     };
-    log::info!("[GUILDID : {}] leave command invoked by user {}", guild_id, ctx.author().id);
+    log::info!(
+        "[GUILDID : {}] leave command invoked by user {}",
+        guild_id,
+        ctx.author().id
+    );
     if let Err(e) = check_speak_permission(ctx).await {
         reply_error(ctx, e.to_string()).await;
         return Ok(());
     }
     ctx.defer_ephemeral().await?;
-    let manager = songbird::get(ctx.serenity_context()).await
+    let manager = songbird::get(ctx.serenity_context())
+        .await
         .ok_or("Songbird not registered")?;
     if manager.get(guild_id).is_some() {
         let _ = manager.remove(guild_id).await;
         // Keep the background scanner from immediately re-joining the channel
         // after a manual /leave.
         auto_join::note_manual_leave(ctx.data(), guild_id);
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.leave_success).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.leave_success)
+                .ephemeral(true),
+        )
+        .await?;
     } else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.not_connected).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.not_connected)
+                .ephemeral(true),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1186,20 +1435,35 @@ async fn stop(ctx: Context<'_>) -> Result<(), Error> {
         reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
         return Ok(());
     };
-    log::info!("[GUILDID : {}] stop command invoked by user {}", guild_id, ctx.author().id);
+    log::info!(
+        "[GUILDID : {}] stop command invoked by user {}",
+        guild_id,
+        ctx.author().id
+    );
     if let Err(e) = check_speak_permission(ctx).await {
         reply_error(ctx, e.to_string()).await;
         return Ok(());
     }
     ctx.defer_ephemeral().await?;
-    let manager = songbird::get(ctx.serenity_context()).await
+    let manager = songbird::get(ctx.serenity_context())
+        .await
         .ok_or("Songbird not registered")?;
     if let Some(handler) = manager.get(guild_id) {
         let mut handler = handler.lock().await;
         handler.stop();
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.stop_success).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.stop_success)
+                .ephemeral(true),
+        )
+        .await?;
     } else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.not_connected).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.not_connected)
+                .ephemeral(true),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1217,22 +1481,38 @@ async fn speak(
     effect: Option<String>,
 ) -> Result<(), Error> {
     log::info!("[GUILDID : {}] speak command invoked by user {} with text: {:?}, voice: {:?}, effect: {:?}", ctx.guild_id().unwrap(), ctx.author().id, text, voice, effect);
-    let (actual_voice, actual_effect) = match resolve_voice_and_effect(voice, effect, "Google").await {
-        Ok(v) => v,
-        Err("invalid_voice") => {
-            ctx.send(poise::CreateReply::default().content(&ctx.data().lang.invalid_voice).ephemeral(true)).await?;
-            return Ok(());
-        }
-        Err(_) => {
-            ctx.send(poise::CreateReply::default().content(&ctx.data().lang.invalid_effect).ephemeral(true)).await?;
-            return Ok(());
-        }
-    };
+    let (actual_voice, actual_effect) =
+        match resolve_voice_and_effect(voice, effect, "Google").await {
+            Ok(v) => v,
+            Err("invalid_voice") => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(&ctx.data().lang.invalid_voice)
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(_) => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(&ctx.data().lang.invalid_effect)
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
 
     // Google TTS has a ~200 character limit; longer text silently fails or
     // returns truncated audio. Reject early with a clear user-facing message.
     if text.chars().count() > 200 {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.text_too_long).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.text_too_long)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1244,51 +1524,75 @@ async fn speak(
         reply_error(ctx, e.to_string()).await;
         return Ok(());
     }
-    let Some(channel_id) = ctx
-        .guild()
-        .and_then(|guild| guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id))
-    else {
+    let Some(channel_id) = ctx.guild().and_then(|guild| {
+        guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|vs| vs.channel_id)
+    }) else {
         reply_error(ctx, ctx.data().lang.must_be_in_voice.clone()).await;
         return Ok(());
     };
-    log::info!("[GUILDID : {}] speak - text: {}, voice: {}, effect: {}", guild_id, text, actual_voice, actual_effect);
+    log::info!(
+        "[GUILDID : {}] speak - text: {}, voice: {}, effect: {}",
+        guild_id,
+        text,
+        actual_voice,
+        actual_effect
+    );
     ctx.defer_ephemeral().await?;
     if !connect_for_playback(ctx, channel_id).await? {
         return Ok(());
     }
     let queue_msg = get_queue_message(&ctx.data().lang).await;
-    let initial_msg = ctx.data().lang.generating_audio.replacen("{}", &text, 1).replacen("{}", &queue_msg, 1);
-    let reply = ctx.send(poise::CreateReply::default().content(initial_msg).ephemeral(true)).await?;
+    let initial_msg = ctx
+        .data()
+        .lang
+        .generating_audio
+        .replacen("{}", &text, 1)
+        .replacen("{}", &queue_msg, 1);
+    let reply = ctx
+        .send(
+            poise::CreateReply::default()
+                .content(initial_msg)
+                .ephemeral(true),
+        )
+        .await?;
 
     let manager = match songbird::get(ctx.serenity_context()).await {
         Some(m) => m,
         None => {
-            reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+            reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
             return Ok(());
         }
     };
     let handler_lock = match manager.get(guild_id) {
         Some(h) => h,
         None => {
-            reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+            reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
             return Ok(());
         }
     };
     if !wait_for_voice_connection(&handler_lock).await {
-        reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
         return Ok(());
     }
 
-    let tts_result = match tts::get_or_generate_tts_with_effect(&text, &actual_voice, &actual_effect).await {
-        Ok(result) => result,
-        Err(e) => {
-            log::error!("TTS generation failed: {}", e);
-            ctx.data().error_tracker.record_error(&BotError::tts_error(&e.to_string(), &actual_voice, false));
-            let error_msg = &ctx.data().lang.tts_error_google;
-            reply_edit(ctx, &reply, (error_msg).to_string()).await;
-            return Ok(());
-        }
-    };
+    let tts_result =
+        match tts::get_or_generate_tts_with_effect(&text, &actual_voice, &actual_effect).await {
+            Ok(result) => result,
+            Err(e) => {
+                log::error!("TTS generation failed: {}", e);
+                ctx.data().error_tracker.record_error(&BotError::tts_error(
+                    &e.to_string(),
+                    &actual_voice,
+                    false,
+                ));
+                let error_msg = &ctx.data().lang.tts_error_google;
+                reply_edit(ctx, &reply, (error_msg).to_string()).await;
+                return Ok(());
+            }
+        };
     // Surface a Google-fallback (cloned voice unavailable) in the final
     // "playing" message instead of silently switching voices. It is appended
     // there because a separate edit would be overwritten milliseconds later.
@@ -1304,21 +1608,37 @@ async fn speak(
 
     let mut handler = handler_lock.lock().await;
     if handler.current_channel().is_none() {
-        reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
         return Ok(());
     }
-    
+
     log::info!("TTS file path: {}", tts_result.file_path);
-    if !tokio::fs::try_exists(&tts_result.file_path).await.unwrap_or(false) {
+    if !tokio::fs::try_exists(&tts_result.file_path)
+        .await
+        .unwrap_or(false)
+    {
         log::error!("TTS file does not exist: {}", tts_result.file_path);
-        reply_edit(ctx, &reply, (&ctx.data().lang.tts_error).to_string()).await;
+        reply_edit(ctx, &reply, ctx.data().lang.tts_error.to_string()).await;
         return Ok(());
     }
     log::info!("Playing audio file: {}", tts_result.file_path);
     let source = songbird::input::File::new(tts_result.file_path.clone());
-    let track = play_with_volume(ctx.serenity_context(), &mut handler, source.into(), &ctx.data().volume, guild_id).await;
+    let track = play_with_volume(
+        ctx.serenity_context(),
+        &mut handler,
+        source.into(),
+        &ctx.data().volume,
+        guild_id,
+    )
+    .await;
     attach_temp_cleanup(&track, &tts_result.file_path);
-    register_track_meta(&track, text.clone(), tts_result.actual_voice.clone());
+    register_track_meta_with_path(
+        &track,
+        text.clone(),
+        tts_result.actual_voice.clone(),
+        &tts_result.file_path,
+        guild_id,
+    );
     log::info!("Audio playback started in guild {}", guild_id);
 
     let components = playback_components(&tts_result.file_path);
@@ -1327,16 +1647,31 @@ async fn speak(
     // that an expired/invalid interaction token doesn't propagate to on_error
     // as "Unknown interaction" — the audio already played successfully, so
     // a failed message update is cosmetic, not a real failure.
-    match reply.edit(ctx, poise::CreateReply::default()
-        .content(ctx.data().lang.playing.replacen("{}", &text, 1).replacen("{}", &tts_result.actual_voice, 1) + &fallback_note)
-        .components(components)
-        .ephemeral(true)
-    ).await {
+    match reply
+        .edit(
+            ctx,
+            poise::CreateReply::default()
+                .content(
+                    ctx.data().lang.playing.replacen("{}", &text, 1).replacen(
+                        "{}",
+                        &tts_result.actual_voice,
+                        1,
+                    ) + &fallback_note,
+                )
+                .components(components)
+                .ephemeral(true),
+        )
+        .await
+    {
         Ok(_) => {}
         Err(e) => {
             let e_str = e.to_string();
-            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged") {
-                log::debug!("speak: reply.edit failed (interaction expired, audio already played): {}", e_str);
+            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged")
+            {
+                log::debug!(
+                    "speak: reply.edit failed (interaction expired, audio already played): {}",
+                    e_str
+                );
             } else {
                 log::warn!("speak: reply.edit failed: {}", e_str);
             }
@@ -1367,24 +1702,40 @@ async fn random(
     // fires for plain speech (a random voice with no effect).
     let voice_explicitly_set = voice.is_some();
     // /random picks a RANDOM voice when the user does not select one.
-    let (actual_voice, actual_effect) = match resolve_voice_and_effect(voice, effect, "random").await {
-        Ok(v) => v,
-        Err("invalid_voice") => {
-            ctx.send(poise::CreateReply::default().content(&ctx.data().lang.invalid_voice).ephemeral(true)).await?;
-            return Ok(());
-        }
-        Err(_) => {
-            ctx.send(poise::CreateReply::default().content(&ctx.data().lang.invalid_effect).ephemeral(true)).await?;
-            return Ok(());
-        }
-    };
+    let (actual_voice, actual_effect) =
+        match resolve_voice_and_effect(voice, effect, "random").await {
+            Ok(v) => v,
+            Err("invalid_voice") => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(&ctx.data().lang.invalid_voice)
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(_) => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(&ctx.data().lang.invalid_effect)
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
 
     // Validate search text length (if provided) — the resulting sentence from
     // the database is already bounded, but an excessively long search query
     // is still wasteful and likely a user mistake.
     if let Some(t) = &text {
         if t.chars().count() > 200 {
-            ctx.send(poise::CreateReply::default().content(&ctx.data().lang.text_too_long).ephemeral(true)).await?;
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(&ctx.data().lang.text_too_long)
+                    .ephemeral(true),
+            )
+            .await?;
             return Ok(());
         }
     }
@@ -1397,14 +1748,21 @@ async fn random(
         reply_error(ctx, e.to_string()).await;
         return Ok(());
     }
-    let Some(channel_id) = ctx
-        .guild()
-        .and_then(|guild| guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id))
-    else {
+    let Some(channel_id) = ctx.guild().and_then(|guild| {
+        guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|vs| vs.channel_id)
+    }) else {
         reply_error(ctx, ctx.data().lang.must_be_in_voice.clone()).await;
         return Ok(());
     };
-    log::info!("[GUILDID : {}] random - voice: {}, text: {:?}", guild_id, actual_voice, text);
+    log::info!(
+        "[GUILDID : {}] random - voice: {}, text: {:?}",
+        guild_id,
+        actual_voice,
+        text
+    );
     ctx.defer_ephemeral().await?;
     if !connect_for_playback(ctx, channel_id).await? {
         return Ok(());
@@ -1414,19 +1772,27 @@ async fn random(
     // try to pick a random MP3 directly from the audios/ folder
     let save_mp3 = std::env::var("SAVE_MP3_ON_DISK")
         .unwrap_or_else(|_| "false".to_string())
-        .to_lowercase() == "true";
+        .to_lowercase()
+        == "true";
 
     let mut cached_audio_path: Option<String> = None;
     // The cached-MP3 shortcut only makes sense when there is NO search text.
     // When the user passes a text to search, they expect a matching sentence
     // from the database — picking an unrelated random cached file would be
     // logically wrong (the audio wouldn't match their query).
-    let has_search = text.as_ref().map_or(false, |t| !t.trim().is_empty());
+    let has_search = text.as_ref().is_some_and(|t| !t.trim().is_empty());
     // The shortcut serves Google-voice files only (clone files are excluded
     // below), so it must not fire when /random picked a cloned voice.
     let voice_is_builtin = tts::AVAILABLE_VOICES.contains(&actual_voice.as_str());
-    if !voice_explicitly_set && voice_is_builtin && actual_effect == "none" && save_mp3 && !has_search {
-        log::info!("random: no voice/effect/search and SAVE_MP3_ON_DISK=true, scanning audios/ folder");
+    if !voice_explicitly_set
+        && voice_is_builtin
+        && actual_effect == "none"
+        && save_mp3
+        && !has_search
+    {
+        log::info!(
+            "random: no voice/effect/search and SAVE_MP3_ON_DISK=true, scanning audios/ folder"
+        );
         if let Ok(mut entries) = tokio::fs::read_dir("audios").await {
             let mut mp3_files = Vec::new();
             while let Ok(Some(entry)) = entries.next_entry().await {
@@ -1455,25 +1821,35 @@ async fn random(
     }
 
     let queue_msg = get_queue_message(&ctx.data().lang).await;
-    let initial_msg = ctx.data().lang.searching_random.replacen("{}", &queue_msg, 1);
-    let reply = ctx.send(poise::CreateReply::default().content(initial_msg).ephemeral(true)).await?;
+    let initial_msg = ctx
+        .data()
+        .lang
+        .searching_random
+        .replacen("{}", &queue_msg, 1);
+    let reply = ctx
+        .send(
+            poise::CreateReply::default()
+                .content(initial_msg)
+                .ephemeral(true),
+        )
+        .await?;
 
     let manager = match songbird::get(ctx.serenity_context()).await {
         Some(m) => m,
         None => {
-            reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+            reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
             return Ok(());
         }
     };
     let handler_lock = match manager.get(guild_id) {
         Some(h) => h,
         None => {
-            reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+            reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
             return Ok(());
         }
     };
     if !wait_for_voice_connection(&handler_lock).await {
-        reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
         return Ok(());
     }
 
@@ -1481,13 +1857,20 @@ async fn random(
     if let Some(audio_path) = &cached_audio_path {
         let mut handler = handler_lock.lock().await;
         if handler.current_channel().is_none() {
-            reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+            reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
             return Ok(());
         }
 
         log::info!("Playing cached audio file: {}", audio_path);
         let source = songbird::input::File::new(audio_path.clone());
-        let track = play_with_volume(ctx.serenity_context(), &mut handler, source.into(), &ctx.data().volume, guild_id).await;
+        let track = play_with_volume(
+            ctx.serenity_context(),
+            &mut handler,
+            source.into(),
+            &ctx.data().volume,
+            guild_id,
+        )
+        .await;
         log::info!("Audio playback started in guild {}", guild_id);
 
         // Derive a human-readable voice name from the filename token.
@@ -1504,23 +1887,43 @@ async fn random(
         // Try to recover the original sentence text from ID3 tags.
         // Falls back to "Cached audio" if the file has no ID3 lyrics
         // (e.g., generated before ID3 tagging was added, or corrupted).
-        let sentence_label = tts::read_id3_lyrics(audio_path).unwrap_or_else(|| "Cached audio".to_string());
-        register_track_meta(&track, sentence_label.clone(), voice_name.clone());
+        let sentence_label =
+            tts::read_id3_lyrics(audio_path).unwrap_or_else(|| "Cached audio".to_string());
+        register_track_meta_with_path(
+            &track,
+            sentence_label.clone(),
+            voice_name.clone(),
+            audio_path,
+            guild_id,
+        );
         attach_temp_cleanup(&track, audio_path);
 
         let components = playback_components(audio_path);
 
         // Use match instead of ? so expired interaction tokens don't propagate
         // to on_error — the audio already started playing on the line above.
-        match reply.edit(ctx, poise::CreateReply::default()
-            .content(ctx.data().lang.playing.replacen("{}", &sentence_label, 1).replacen("{}", &voice_name, 1))
-            .components(components)
-            .ephemeral(true)
-        ).await {
+        match reply
+            .edit(
+                ctx,
+                poise::CreateReply::default()
+                    .content(
+                        ctx.data()
+                            .lang
+                            .playing
+                            .replacen("{}", &sentence_label, 1)
+                            .replacen("{}", &voice_name, 1),
+                    )
+                    .components(components)
+                    .ephemeral(true),
+            )
+            .await
+        {
             Ok(_) => {}
             Err(e) => {
                 let e_str = e.to_string();
-                if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged") {
+                if e_str.contains("Unknown interaction")
+                    || e_str.contains("already been acknowledged")
+                {
                     log::debug!("random (cached): reply.edit failed (interaction expired, audio already played): {}", e_str);
                 } else {
                     log::warn!("random (cached): reply.edit failed: {}", e_str);
@@ -1574,11 +1977,21 @@ async fn random(
         random_sentence.clone()
     };
 
-    let tts_result = match tts::get_or_generate_tts_with_effect(&tts_text, &actual_voice, &actual_effect).await {
+    let tts_result = match tts::get_or_generate_tts_with_effect(
+        &tts_text,
+        &actual_voice,
+        &actual_effect,
+    )
+    .await
+    {
         Ok(result) => result,
         Err(e) => {
             log::error!("TTS generation failed: {}", e);
-            ctx.data().error_tracker.record_error(&BotError::tts_error(&e.to_string(), &actual_voice, false));
+            ctx.data().error_tracker.record_error(&BotError::tts_error(
+                &e.to_string(),
+                &actual_voice,
+                false,
+            ));
             let error_msg = &ctx.data().lang.tts_error_google;
             reply_edit(ctx, &reply, (error_msg).to_string()).await;
             return Ok(());
@@ -1595,37 +2008,69 @@ async fn random(
 
     let mut handler = handler_lock.lock().await;
     if handler.current_channel().is_none() {
-        reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
         return Ok(());
     }
-    
+
     log::info!("TTS file path: {}", tts_result.file_path);
-    if !tokio::fs::try_exists(&tts_result.file_path).await.unwrap_or(false) {
+    if !tokio::fs::try_exists(&tts_result.file_path)
+        .await
+        .unwrap_or(false)
+    {
         log::error!("TTS file does not exist: {}", tts_result.file_path);
-        reply_edit(ctx, &reply, (&ctx.data().lang.tts_error).to_string()).await;
+        reply_edit(ctx, &reply, ctx.data().lang.tts_error.to_string()).await;
         return Ok(());
     }
     log::info!("Playing audio file: {}", tts_result.file_path);
     let source = songbird::input::File::new(tts_result.file_path.clone());
-    let track = play_with_volume(ctx.serenity_context(), &mut handler, source.into(), &ctx.data().volume, guild_id).await;
+    let track = play_with_volume(
+        ctx.serenity_context(),
+        &mut handler,
+        source.into(),
+        &ctx.data().volume,
+        guild_id,
+    )
+    .await;
     attach_temp_cleanup(&track, &tts_result.file_path);
-    register_track_meta(&track, tts_text.clone(), tts_result.actual_voice.clone());
+    register_track_meta_with_path(
+        &track,
+        tts_text.clone(),
+        tts_result.actual_voice.clone(),
+        &tts_result.file_path,
+        guild_id,
+    );
     log::info!("Audio playback started in guild {}", guild_id);
 
     let components = playback_components(&tts_result.file_path);
 
     // Same pattern as speak: don't propagate reply.edit errors to on_error
     // since the audio already played successfully.
-    match reply.edit(ctx, poise::CreateReply::default()
-        .content(ctx.data().lang.playing.replacen("{}", &tts_text, 1).replacen("{}", &tts_result.actual_voice, 1) + &fallback_note)
-        .components(components)
-        .ephemeral(true)
-    ).await {
+    match reply
+        .edit(
+            ctx,
+            poise::CreateReply::default()
+                .content(
+                    ctx.data()
+                        .lang
+                        .playing
+                        .replacen("{}", &tts_text, 1)
+                        .replacen("{}", &tts_result.actual_voice, 1)
+                        + &fallback_note,
+                )
+                .components(components)
+                .ephemeral(true),
+        )
+        .await
+    {
         Ok(_) => {}
         Err(e) => {
             let e_str = e.to_string();
-            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged") {
-                log::debug!("random: reply.edit failed (interaction expired, audio already played): {}", e_str);
+            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged")
+            {
+                log::debug!(
+                    "random: reply.edit failed (interaction expired, audio already played): {}",
+                    e_str
+                );
             } else {
                 log::warn!("random: reply.edit failed: {}", e_str);
             }
@@ -1646,29 +2091,60 @@ async fn ask(
     #[description = "Effetto audio (default: none)"]
     #[autocomplete = "effect_autocomplete"]
     effect: Option<String>,
+    #[description = "Rispondi solo in testo, senza TTS/voce (default: false)"] text_only: Option<
+        bool,
+    >,
+    #[description = "Usa la ricerca web per arricchire la risposta (default: true)"]
+    web_search: Option<bool>,
 ) -> Result<(), Error> {
-    log::info!("[GUILDID : {}] ask command invoked by user {} with text: {:?}", ctx.guild_id().unwrap(), ctx.author().id, text);
+    log::info!(
+        "[GUILDID : {}] ask command invoked by user {} with text: {:?}",
+        ctx.guild_id().unwrap(),
+        ctx.author().id,
+        text
+    );
 
     // Check if LLM is configured before doing anything else
     if !llm::is_configured() {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.ask_not_configured).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.ask_not_configured)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
 
-    let (actual_voice, actual_effect) = match resolve_voice_and_effect(voice, effect, "Google").await {
-        Ok(v) => v,
-        Err("invalid_voice") => {
-            ctx.send(poise::CreateReply::default().content(&ctx.data().lang.invalid_voice).ephemeral(true)).await?;
-            return Ok(());
-        }
-        Err(_) => {
-            ctx.send(poise::CreateReply::default().content(&ctx.data().lang.invalid_effect).ephemeral(true)).await?;
-            return Ok(());
-        }
-    };
+    let (actual_voice, actual_effect) =
+        match resolve_voice_and_effect(voice, effect, "Google").await {
+            Ok(v) => v,
+            Err("invalid_voice") => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(&ctx.data().lang.invalid_voice)
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(_) => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(&ctx.data().lang.invalid_effect)
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
 
     if text.chars().count() > 500 {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.ask_text_too_long).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.ask_text_too_long)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1680,23 +2156,36 @@ async fn ask(
         reply_error(ctx, e.to_string()).await;
         return Ok(());
     }
-    let Some(channel_id) = ctx
-        .guild()
-        .and_then(|guild| guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id))
-    else {
-        reply_error(ctx, ctx.data().lang.must_be_in_voice.clone()).await;
-        return Ok(());
+    let text_only = text_only.unwrap_or(false);
+    let allow_web_search = web_search.unwrap_or(true);
+    let channel_id = if text_only {
+        None
+    } else {
+        let Some(channel_id) = ctx.guild().and_then(|guild| {
+            guild
+                .voice_states
+                .get(&ctx.author().id)
+                .and_then(|vs| vs.channel_id)
+        }) else {
+            reply_error(ctx, ctx.data().lang.must_be_in_voice.clone()).await;
+            return Ok(());
+        };
+        Some(channel_id)
     };
     ctx.defer_ephemeral().await?;
-    if !connect_for_playback(ctx, channel_id).await? {
-        return Ok(());
+    if let Some(channel_id) = channel_id {
+        if !connect_for_playback(ctx, channel_id).await? {
+            return Ok(());
+        }
     }
 
     // Get the bot's current effective name for the LLM system prompt
     // (guild nickname, then global name, then username — never hardcoded).
-    let bot_nickname = ctx.guild()
+    let bot_nickname = ctx
+        .guild()
         .and_then(|g| {
-            g.members.get(&ctx.cache().current_user().id)
+            g.members
+                .get(&ctx.cache().current_user().id)
                 .and_then(|m| m.nick.clone())
         })
         .or_else(|| ctx.cache().current_user().global_name.clone())
@@ -1707,29 +2196,51 @@ async fn ask(
         .await
         .unwrap_or_default();
 
-    // Fetch conversation history for this guild so the LLM has context
-    let history: Vec<ConversationMessage> = {
-        let conversations = ctx.data().conversations.lock().unwrap();
-        conversations.get(&guild_id.get()).cloned().unwrap_or_default()
-    };
+    // Fetch persistent conversation history for this guild so the LLM has
+    // context that survives restarts.
+    let history_rows = database::load_conversation_history(&ctx.data().db_pool, guild_id.get(), 20)
+        .await
+        .unwrap_or_else(|e| {
+            log::warn!("ask: failed to load conversation history: {}", e);
+            Vec::new()
+        });
+    let llm_history: Vec<llm::ConversationMessage> = history_rows
+        .into_iter()
+        .map(|(role, content)| llm::ConversationMessage { role, content })
+        .collect();
 
     let queue_msg = get_queue_message(&ctx.data().lang).await;
-    let initial_msg = ctx.data().lang.ask_generating
+    let initial_msg = ctx
+        .data()
+        .lang
+        .ask_generating
         .replacen("{}", &text, 1)
         .replacen("{}", &queue_msg, 1);
-    let reply = ctx.send(poise::CreateReply::default().content(initial_msg).ephemeral(true)).await?;
+    let reply = ctx
+        .send(
+            poise::CreateReply::default()
+                .content(initial_msg)
+                .ephemeral(true),
+        )
+        .await?;
 
-    // Query the LLM with database context and conversation history
-    let llm_history: Vec<llm::ConversationMessage> = history
-        .iter()
-        .map(|m| llm::ConversationMessage { role: m.role.clone(), content: m.content.clone() })
-        .collect();
-    let llm_response = match llm::ask(&text, &db_sentences, &bot_nickname, &llm_history).await {
+    // Query the LLM with database context and conversation history.
+    let llm_response = match llm::ask(
+        &text,
+        &db_sentences,
+        &bot_nickname,
+        &llm_history,
+        allow_web_search,
+    )
+    .await
+    {
         Ok(response) => response,
         Err(e) => {
             log::error!("[GUILDID : {}] ask - LLM failed: {}", guild_id, e);
-            ctx.data().error_tracker.record_error(&BotError::api_error("llm", &e, None));
-            reply_edit(ctx, &reply, (&ctx.data().lang.ask_error).to_string()).await;
+            ctx.data()
+                .error_tracker
+                .record_error(&BotError::api_error("llm", &e, None));
+            reply_edit(ctx, &reply, ctx.data().lang.ask_error.to_string()).await;
             return Ok(());
         }
     };
@@ -1738,50 +2249,65 @@ async fn ask(
     // Never speak the refusal boilerplate — tell the user in chat instead and
     // stop before TTS-generation, playback, or persistence.
     if llm::is_refusal_error(&llm_response) {
-        log::warn!("[GUILDID : {}] ask - LLM refused the request, not speaking it", guild_id);
-        reply_edit(ctx, &reply, (&ctx.data().lang.ask_refused).to_string()).await;
+        log::warn!(
+            "[GUILDID : {}] ask - LLM refused the request, not speaking it",
+            guild_id
+        );
+        reply_edit(ctx, &reply, ctx.data().lang.ask_refused.to_string()).await;
         return Ok(());
     }
 
-    log::info!("[GUILDID : {}] ask - LLM response: {:?}", guild_id, llm_response);
+    log::info!(
+        "[GUILDID : {}] ask - LLM response: {:?}",
+        guild_id,
+        llm_response
+    );
 
     // Save the LLM response as a sentence in the database (like /speak does)
     if let Err(e) = database::insert_sentence(&ctx.data().db_pool, &llm_response).await {
         log::error!("Failed to insert LLM response into database: {}", e);
     }
 
-    // Store the user question and LLM response in conversation history
-    // so the LLM can have context of previous questions in this guild.
-    // Keep only the last 20 messages to prevent unbounded memory growth.
+    // Persist the user question and LLM response in conversation history so
+    // the LLM has context across restarts. Keep only the newest 20 messages.
+    if let Err(e) = database::append_conversation_messages(
+        &ctx.data().db_pool,
+        guild_id.get(),
+        &[
+            ("user", text.as_str()),
+            ("assistant", llm_response.as_str()),
+        ],
+        20,
+    )
+    .await
     {
-        let mut conversations = ctx.data().conversations.lock().unwrap();
-        let guild_history = conversations.entry(guild_id.get()).or_insert_with(Vec::new);
-        guild_history.push(ConversationMessage { role: "user".to_string(), content: text.clone() });
-        guild_history.push(ConversationMessage { role: "assistant".to_string(), content: llm_response.clone() });
-        // Trim to last 20 messages (10 user + 10 assistant exchanges)
-        if guild_history.len() > 20 {
-            let start = guild_history.len() - 20;
-            guild_history.drain(0..start);
-        }
+        log::error!("ask: failed to persist conversation history: {}", e);
+    }
+
+    // Text-only mode: return the answer in chat without requiring or touching
+    // voice/TTS playback.
+    if text_only {
+        reply_edit(ctx, &reply, llm_response.clone()).await;
+        return Ok(());
     }
 
     // Generate TTS for the LLM response (same flow as /speak)
     let manager = match songbird::get(ctx.serenity_context()).await {
         Some(m) => m,
         None => {
-            reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+            reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
             return Ok(());
         }
     };
     let handler_lock = match manager.get(guild_id) {
         Some(h) => h,
         None => {
-            reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+            reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
             return Ok(());
         }
     };
     if !wait_for_voice_connection(&handler_lock).await {
-        reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
         return Ok(());
     }
 
@@ -1795,11 +2321,21 @@ async fn ask(
         llm_response.clone()
     };
 
-    let tts_result = match tts::get_or_generate_tts_with_effect(&tts_text, &actual_voice, &actual_effect).await {
+    let tts_result = match tts::get_or_generate_tts_with_effect(
+        &tts_text,
+        &actual_voice,
+        &actual_effect,
+    )
+    .await
+    {
         Ok(result) => result,
         Err(e) => {
             log::error!("ask: TTS generation failed: {}", e);
-            ctx.data().error_tracker.record_error(&BotError::tts_error(&e.to_string(), &actual_voice, false));
+            ctx.data().error_tracker.record_error(&BotError::tts_error(
+                &e.to_string(),
+                &actual_voice,
+                false,
+            ));
             let error_msg = &ctx.data().lang.tts_error_google;
             reply_edit(ctx, &reply, (error_msg).to_string()).await;
             return Ok(());
@@ -1816,37 +2352,69 @@ async fn ask(
 
     let mut handler = handler_lock.lock().await;
     if handler.current_channel().is_none() {
-        reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
         return Ok(());
     }
 
     log::info!("ask: TTS file path: {}", tts_result.file_path);
-    if !tokio::fs::try_exists(&tts_result.file_path).await.unwrap_or(false) {
+    if !tokio::fs::try_exists(&tts_result.file_path)
+        .await
+        .unwrap_or(false)
+    {
         log::error!("ask: TTS file does not exist: {}", tts_result.file_path);
-        reply_edit(ctx, &reply, (&ctx.data().lang.tts_error).to_string()).await;
+        reply_edit(ctx, &reply, ctx.data().lang.tts_error.to_string()).await;
         return Ok(());
     }
     log::info!("ask: Playing audio file: {}", tts_result.file_path);
     let source = songbird::input::File::new(tts_result.file_path.clone());
-    let track = play_with_volume(ctx.serenity_context(), &mut handler, source.into(), &ctx.data().volume, guild_id).await;
+    let track = play_with_volume(
+        ctx.serenity_context(),
+        &mut handler,
+        source.into(),
+        &ctx.data().volume,
+        guild_id,
+    )
+    .await;
     attach_temp_cleanup(&track, &tts_result.file_path);
-    register_track_meta(&track, llm_response.clone(), tts_result.actual_voice.clone());
+    register_track_meta_with_path(
+        &track,
+        llm_response.clone(),
+        tts_result.actual_voice.clone(),
+        &tts_result.file_path,
+        guild_id,
+    );
     log::info!("ask: Audio playback started in guild {}", guild_id);
 
     let components = playback_components(&tts_result.file_path);
 
     // Use match instead of ? so expired interaction tokens don't propagate
     // to on_error — the audio already played successfully.
-    match reply.edit(ctx, poise::CreateReply::default()
-        .content(ctx.data().lang.playing.replacen("{}", &llm_response, 1).replacen("{}", &tts_result.actual_voice, 1) + &fallback_note)
-        .components(components)
-        .ephemeral(true)
-    ).await {
+    match reply
+        .edit(
+            ctx,
+            poise::CreateReply::default()
+                .content(
+                    ctx.data()
+                        .lang
+                        .playing
+                        .replacen("{}", &llm_response, 1)
+                        .replacen("{}", &tts_result.actual_voice, 1)
+                        + &fallback_note,
+                )
+                .components(components)
+                .ephemeral(true),
+        )
+        .await
+    {
         Ok(_) => {}
         Err(e) => {
             let e_str = e.to_string();
-            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged") {
-                log::debug!("ask: reply.edit failed (interaction expired, audio already played): {}", e_str);
+            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged")
+            {
+                log::debug!(
+                    "ask: reply.edit failed (interaction expired, audio already played): {}",
+                    e_str
+                );
             } else {
                 log::warn!("ask: reply.edit failed: {}", e_str);
             }
@@ -1869,28 +2437,55 @@ async fn translate(
     #[autocomplete = "effect_autocomplete"]
     effect: Option<String>,
 ) -> Result<(), Error> {
-    log::info!("[GUILDID : {}] translate command invoked by user {} with text: {:?}, target_lang: {}", ctx.guild_id().unwrap(), ctx.author().id, text, target_lang);
+    log::info!(
+        "[GUILDID : {}] translate command invoked by user {} with text: {:?}, target_lang: {}",
+        ctx.guild_id().unwrap(),
+        ctx.author().id,
+        text,
+        target_lang
+    );
 
     // Check if LLM is configured before doing anything else
     if !llm::is_configured() {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.ask_not_configured).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.ask_not_configured)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
 
-    let (actual_voice, actual_effect) = match resolve_voice_and_effect(voice, effect, "Google").await {
-        Ok(v) => v,
-        Err("invalid_voice") => {
-            ctx.send(poise::CreateReply::default().content(&ctx.data().lang.invalid_voice).ephemeral(true)).await?;
-            return Ok(());
-        }
-        Err(_) => {
-            ctx.send(poise::CreateReply::default().content(&ctx.data().lang.invalid_effect).ephemeral(true)).await?;
-            return Ok(());
-        }
-    };
+    let (actual_voice, actual_effect) =
+        match resolve_voice_and_effect(voice, effect, "Google").await {
+            Ok(v) => v,
+            Err("invalid_voice") => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(&ctx.data().lang.invalid_voice)
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(_) => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(&ctx.data().lang.invalid_effect)
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
 
     if text.chars().count() > 500 {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.ask_text_too_long).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.ask_text_too_long)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1902,10 +2497,12 @@ async fn translate(
         reply_error(ctx, e.to_string()).await;
         return Ok(());
     }
-    let Some(channel_id) = ctx
-        .guild()
-        .and_then(|guild| guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id))
-    else {
+    let Some(channel_id) = ctx.guild().and_then(|guild| {
+        guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|vs| vs.channel_id)
+    }) else {
         reply_error(ctx, ctx.data().lang.must_be_in_voice.clone()).await;
         return Ok(());
     };
@@ -1915,24 +2512,39 @@ async fn translate(
     }
 
     let queue_msg = get_queue_message(&ctx.data().lang).await;
-    let initial_msg = ctx.data().lang.translating
+    let initial_msg = ctx
+        .data()
+        .lang
+        .translating
         .replacen("{}", &text, 1)
         .replacen("{}", &target_lang, 1)
         .replacen("{}", &queue_msg, 1);
-    let reply = ctx.send(poise::CreateReply::default().content(initial_msg).ephemeral(true)).await?;
+    let reply = ctx
+        .send(
+            poise::CreateReply::default()
+                .content(initial_msg)
+                .ephemeral(true),
+        )
+        .await?;
 
     // Use the LLM to translate the text
     let translated = match llm::translate(&text, &target_lang).await {
         Ok(response) => response,
         Err(e) => {
             log::error!("[GUILDID : {}] translate - LLM failed: {}", guild_id, e);
-            ctx.data().error_tracker.record_error(&BotError::api_error("llm", &e, None));
-            reply_edit(ctx, &reply, (&ctx.data().lang.ask_error).to_string()).await;
+            ctx.data()
+                .error_tracker
+                .record_error(&BotError::api_error("llm", &e, None));
+            reply_edit(ctx, &reply, ctx.data().lang.ask_error.to_string()).await;
             return Ok(());
         }
     };
 
-    log::info!("[GUILDID : {}] translate - result: {:?}", guild_id, translated);
+    log::info!(
+        "[GUILDID : {}] translate - result: {:?}",
+        guild_id,
+        translated
+    );
 
     // Save the translated text as a sentence in the database
     if let Err(e) = database::insert_sentence(&ctx.data().db_pool, &translated).await {
@@ -1943,19 +2555,19 @@ async fn translate(
     let manager = match songbird::get(ctx.serenity_context()).await {
         Some(m) => m,
         None => {
-            reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+            reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
             return Ok(());
         }
     };
     let handler_lock = match manager.get(guild_id) {
         Some(h) => h,
         None => {
-            reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+            reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
             return Ok(());
         }
     };
     if !wait_for_voice_connection(&handler_lock).await {
-        reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
         return Ok(());
     }
 
@@ -1969,11 +2581,21 @@ async fn translate(
         translated.clone()
     };
 
-    let tts_result = match tts::get_or_generate_tts_with_effect(&tts_text, &actual_voice, &actual_effect).await {
+    let tts_result = match tts::get_or_generate_tts_with_effect(
+        &tts_text,
+        &actual_voice,
+        &actual_effect,
+    )
+    .await
+    {
         Ok(result) => result,
         Err(e) => {
             log::error!("translate: TTS generation failed: {}", e);
-            ctx.data().error_tracker.record_error(&BotError::tts_error(&e.to_string(), &actual_voice, false));
+            ctx.data().error_tracker.record_error(&BotError::tts_error(
+                &e.to_string(),
+                &actual_voice,
+                false,
+            ));
             let error_msg = &ctx.data().lang.tts_error_google;
             reply_edit(ctx, &reply, (error_msg).to_string()).await;
             return Ok(());
@@ -1990,33 +2612,68 @@ async fn translate(
 
     let mut handler = handler_lock.lock().await;
     if handler.current_channel().is_none() {
-        reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
         return Ok(());
     }
 
-    if !tokio::fs::try_exists(&tts_result.file_path).await.unwrap_or(false) {
-        log::error!("translate: TTS file does not exist: {}", tts_result.file_path);
-        reply_edit(ctx, &reply, (&ctx.data().lang.tts_error).to_string()).await;
+    if !tokio::fs::try_exists(&tts_result.file_path)
+        .await
+        .unwrap_or(false)
+    {
+        log::error!(
+            "translate: TTS file does not exist: {}",
+            tts_result.file_path
+        );
+        reply_edit(ctx, &reply, ctx.data().lang.tts_error.to_string()).await;
         return Ok(());
     }
     log::info!("translate: Playing audio file: {}", tts_result.file_path);
     let source = songbird::input::File::new(tts_result.file_path.clone());
-    let track = play_with_volume(ctx.serenity_context(), &mut handler, source.into(), &ctx.data().volume, guild_id).await;
+    let track = play_with_volume(
+        ctx.serenity_context(),
+        &mut handler,
+        source.into(),
+        &ctx.data().volume,
+        guild_id,
+    )
+    .await;
     attach_temp_cleanup(&track, &tts_result.file_path);
-    register_track_meta(&track, translated.clone(), tts_result.actual_voice.clone());
+    register_track_meta_with_path(
+        &track,
+        translated.clone(),
+        tts_result.actual_voice.clone(),
+        &tts_result.file_path,
+        guild_id,
+    );
 
     let components = playback_components(&tts_result.file_path);
 
-    match reply.edit(ctx, poise::CreateReply::default()
-        .content(ctx.data().lang.playing.replacen("{}", &translated, 1).replacen("{}", &tts_result.actual_voice, 1) + &fallback_note)
-        .components(components)
-        .ephemeral(true)
-    ).await {
+    match reply
+        .edit(
+            ctx,
+            poise::CreateReply::default()
+                .content(
+                    ctx.data()
+                        .lang
+                        .playing
+                        .replacen("{}", &translated, 1)
+                        .replacen("{}", &tts_result.actual_voice, 1)
+                        + &fallback_note,
+                )
+                .components(components)
+                .ephemeral(true),
+        )
+        .await
+    {
         Ok(_) => {}
         Err(e) => {
             let e_str = e.to_string();
-            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged") {
-                log::debug!("translate: reply.edit failed (interaction expired): {}", e_str);
+            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged")
+            {
+                log::debug!(
+                    "translate: reply.edit failed (interaction expired): {}",
+                    e_str
+                );
             } else {
                 log::warn!("translate: reply.edit failed: {}", e_str);
             }
@@ -2037,19 +2694,34 @@ async fn joke(
     #[autocomplete = "effect_autocomplete"]
     effect: Option<String>,
 ) -> Result<(), Error> {
-    log::info!("[GUILDID : {}] joke command invoked by user {}", ctx.guild_id().unwrap(), ctx.author().id);
+    log::info!(
+        "[GUILDID : {}] joke command invoked by user {}",
+        ctx.guild_id().unwrap(),
+        ctx.author().id
+    );
 
-    let (actual_voice, actual_effect) = match resolve_voice_and_effect(voice, effect, "Google").await {
-        Ok(v) => v,
-        Err("invalid_voice") => {
-            ctx.send(poise::CreateReply::default().content(&ctx.data().lang.invalid_voice).ephemeral(true)).await?;
-            return Ok(());
-        }
-        Err(_) => {
-            ctx.send(poise::CreateReply::default().content(&ctx.data().lang.invalid_effect).ephemeral(true)).await?;
-            return Ok(());
-        }
-    };
+    let (actual_voice, actual_effect) =
+        match resolve_voice_and_effect(voice, effect, "Google").await {
+            Ok(v) => v,
+            Err("invalid_voice") => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(&ctx.data().lang.invalid_voice)
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(_) => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(&ctx.data().lang.invalid_effect)
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
 
     let Some(guild_id) = ctx.guild_id() else {
         reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
@@ -2059,10 +2731,12 @@ async fn joke(
         reply_error(ctx, e.to_string()).await;
         return Ok(());
     }
-    let Some(channel_id) = ctx
-        .guild()
-        .and_then(|guild| guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id))
-    else {
+    let Some(channel_id) = ctx.guild().and_then(|guild| {
+        guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|vs| vs.channel_id)
+    }) else {
         reply_error(ctx, ctx.data().lang.must_be_in_voice.clone()).await;
         return Ok(());
     };
@@ -2071,7 +2745,13 @@ async fn joke(
         return Ok(());
     }
 
-    let reply = ctx.send(poise::CreateReply::default().content(&ctx.data().lang.processing).ephemeral(true)).await?;
+    let reply = ctx
+        .send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.processing)
+                .ephemeral(true),
+        )
+        .await?;
 
     // Fetch a joke from JokeAPI (free, no API key needed). JokeAPI has no
     // Italian jokes, so fetch English ones and translate to the configured
@@ -2083,7 +2763,7 @@ async fn joke(
         Ok(resp) => {
             if !resp.status().is_success() {
                 log::error!("joke: JokeAPI returned status {}", resp.status());
-                reply_edit(ctx, &reply, (&ctx.data().lang.joke_error).to_string()).await;
+                reply_edit(ctx, &reply, ctx.data().lang.joke_error.to_string()).await;
                 return Ok(());
             }
             match resp.json::<serde_json::Value>().await {
@@ -2091,9 +2771,12 @@ async fn joke(
                     // JokeAPI returns either:
                     // {"type":"twopart","setup":"...","delivery":"..."}
                     // {"type":"single","joke":"..."}
-                    if json.get("error").is_some_and(|e| e.as_bool().unwrap_or(false)) {
+                    if json
+                        .get("error")
+                        .is_some_and(|e| e.as_bool().unwrap_or(false))
+                    {
                         log::error!("joke: JokeAPI returned error: {:?}", json);
-                        reply_edit(ctx, &reply, (&ctx.data().lang.joke_error).to_string()).await;
+                        reply_edit(ctx, &reply, ctx.data().lang.joke_error.to_string()).await;
                         return Ok(());
                     }
                     let setup = json.get("setup").and_then(|s| s.as_str()).unwrap_or("");
@@ -2105,25 +2788,29 @@ async fn joke(
                         single.to_string()
                     } else {
                         log::error!("joke: JokeAPI returned unexpected format: {:?}", json);
-                        reply_edit(ctx, &reply, (&ctx.data().lang.joke_error).to_string()).await;
+                        reply_edit(ctx, &reply, ctx.data().lang.joke_error.to_string()).await;
                         return Ok(());
                     }
                 }
                 Err(e) => {
                     log::error!("joke: failed to parse JokeAPI response: {}", e);
-                    reply_edit(ctx, &reply, (&ctx.data().lang.joke_error).to_string()).await;
+                    reply_edit(ctx, &reply, ctx.data().lang.joke_error.to_string()).await;
                     return Ok(());
                 }
             }
         }
         Err(e) => {
             log::error!("joke: failed to fetch from JokeAPI: {}", e);
-            reply_edit(ctx, &reply, (&ctx.data().lang.joke_error).to_string()).await;
+            reply_edit(ctx, &reply, ctx.data().lang.joke_error.to_string()).await;
             return Ok(());
         }
     };
 
-    log::info!("[GUILDID : {}] joke: fetched joke ({} chars)", guild_id, joke_text.len());
+    log::info!(
+        "[GUILDID : {}] joke: fetched joke ({} chars)",
+        guild_id,
+        joke_text.len()
+    );
 
     // JokeAPI only serves English + a few non-Italian languages. When the
     // configured language isn't English, translate the joke via the LLM so it
@@ -2132,10 +2819,19 @@ async fn joke(
     if lang_code != "eng" && llm::is_configured() {
         match llm::translate(&joke_text, "it").await {
             Ok(translated) => {
-                log::info!("[GUILDID : {}] joke: translated to {} ({} chars)", guild_id, lang_code, translated.len());
+                log::info!(
+                    "[GUILDID : {}] joke: translated to {} ({} chars)",
+                    guild_id,
+                    lang_code,
+                    translated.len()
+                );
                 joke_text = translated;
             }
-            Err(e) => log::warn!("[GUILDID : {}] joke: failed to translate joke: {}", guild_id, e),
+            Err(e) => log::warn!(
+                "[GUILDID : {}] joke: failed to translate joke: {}",
+                guild_id,
+                e
+            ),
         }
     }
 
@@ -2158,27 +2854,37 @@ async fn joke(
     let manager = match songbird::get(ctx.serenity_context()).await {
         Some(m) => m,
         None => {
-            reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+            reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
             return Ok(());
         }
     };
     let handler_lock = match manager.get(guild_id) {
         Some(h) => h,
         None => {
-            reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+            reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
             return Ok(());
         }
     };
     if !wait_for_voice_connection(&handler_lock).await {
-        reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
         return Ok(());
     }
 
-    let tts_result = match tts::get_or_generate_tts_with_effect(&tts_text, &actual_voice, &actual_effect).await {
+    let tts_result = match tts::get_or_generate_tts_with_effect(
+        &tts_text,
+        &actual_voice,
+        &actual_effect,
+    )
+    .await
+    {
         Ok(result) => result,
         Err(e) => {
             log::error!("joke: TTS generation failed: {}", e);
-            ctx.data().error_tracker.record_error(&BotError::tts_error(&e.to_string(), &actual_voice, false));
+            ctx.data().error_tracker.record_error(&BotError::tts_error(
+                &e.to_string(),
+                &actual_voice,
+                false,
+            ));
             let error_msg = &ctx.data().lang.tts_error_google;
             reply_edit(ctx, &reply, (error_msg).to_string()).await;
             return Ok(());
@@ -2195,32 +2901,61 @@ async fn joke(
 
     let mut handler = handler_lock.lock().await;
     if handler.current_channel().is_none() {
-        reply_edit(ctx, &reply, (&ctx.data().lang.bot_not_ready).to_string()).await;
+        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
         return Ok(());
     }
 
-    if !tokio::fs::try_exists(&tts_result.file_path).await.unwrap_or(false) {
+    if !tokio::fs::try_exists(&tts_result.file_path)
+        .await
+        .unwrap_or(false)
+    {
         log::error!("joke: TTS file does not exist: {}", tts_result.file_path);
-        reply_edit(ctx, &reply, (&ctx.data().lang.tts_error).to_string()).await;
+        reply_edit(ctx, &reply, ctx.data().lang.tts_error.to_string()).await;
         return Ok(());
     }
     log::info!("joke: Playing audio file: {}", tts_result.file_path);
     let source = songbird::input::File::new(tts_result.file_path.clone());
-    let track = play_with_volume(ctx.serenity_context(), &mut handler, source.into(), &ctx.data().volume, guild_id).await;
+    let track = play_with_volume(
+        ctx.serenity_context(),
+        &mut handler,
+        source.into(),
+        &ctx.data().volume,
+        guild_id,
+    )
+    .await;
     attach_temp_cleanup(&track, &tts_result.file_path);
-    register_track_meta(&track, tts_text.clone(), tts_result.actual_voice.clone());
+    register_track_meta_with_path(
+        &track,
+        tts_text.clone(),
+        tts_result.actual_voice.clone(),
+        &tts_result.file_path,
+        guild_id,
+    );
 
     let components = playback_components(&tts_result.file_path);
 
-    match reply.edit(ctx, poise::CreateReply::default()
-        .content(ctx.data().lang.playing.replacen("{}", &tts_text, 1).replacen("{}", &tts_result.actual_voice, 1) + &fallback_note)
-        .components(components)
-        .ephemeral(true)
-    ).await {
+    match reply
+        .edit(
+            ctx,
+            poise::CreateReply::default()
+                .content(
+                    ctx.data()
+                        .lang
+                        .playing
+                        .replacen("{}", &tts_text, 1)
+                        .replacen("{}", &tts_result.actual_voice, 1)
+                        + &fallback_note,
+                )
+                .components(components)
+                .ephemeral(true),
+        )
+        .await
+    {
         Ok(_) => {}
         Err(e) => {
             let e_str = e.to_string();
-            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged") {
+            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged")
+            {
                 log::debug!("joke: reply.edit failed (interaction expired): {}", e_str);
             } else {
                 log::warn!("joke: reply.edit failed: {}", e_str);
@@ -2231,14 +2966,200 @@ async fn joke(
     Ok(())
 }
 
+fn uptime_string() -> String {
+    let boot = BOOT_TIME.get_or_init(std::time::Instant::now);
+    let elapsed = boot.elapsed();
+    let hours = elapsed.as_secs() / 3600;
+    let mins = (elapsed.as_secs() % 3600) / 60;
+    format!("{}h {}m", hours, mins)
+}
+
+fn last_call_label(lang: &lang::Lang, timestamp: u64) -> String {
+    match metrics::age_seconds(timestamp) {
+        None => lang.health_never.clone(),
+        Some(secs) => lang.health_ago.replacen("{}", &secs.to_string(), 1),
+    }
+}
+
+/// Show bot latency (database round-trip and Discord REST gateway lookup).
+#[poise::command(slash_command, user_cooldown = 3)]
+async fn ping(ctx: Context<'_>) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
+    let db_start = std::time::Instant::now();
+    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(&ctx.data().db_pool)
+        .await
+        .is_ok();
+    let db_ms = db_start.elapsed().as_millis();
+    let api_start = std::time::Instant::now();
+    let api_ok = ctx.serenity_context().http.get_gateway().await.is_ok();
+    let api_ms = api_start.elapsed().as_millis();
+    let db_status = if db_ok {
+        lang.health_ok.as_str()
+    } else {
+        lang.health_down.as_str()
+    };
+    let api_status = if api_ok {
+        lang.health_ok.as_str()
+    } else {
+        lang.health_down.as_str()
+    };
+    let content = format!(
+        "**{}**\n{}\n{}\n{}: {}",
+        lang.ping_title,
+        lang.ping_db
+            .replacen("{}", &db_ms.to_string(), 1)
+            .replacen("{}", db_status, 1),
+        lang.ping_api
+            .replacen("{}", &api_ms.to_string(), 1)
+            .replacen("{}", api_status, 1),
+        lang.stats_uptime,
+        uptime_string()
+    );
+    ctx.send(
+        poise::CreateReply::default()
+            .content(content)
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Show component health and runtime metrics without reading the logs.
+#[poise::command(slash_command, user_cooldown = 5)]
+async fn health(ctx: Context<'_>) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
+
+    let db_start = std::time::Instant::now();
+    let db_ok = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sentences")
+        .fetch_one(&ctx.data().db_pool)
+        .await
+        .is_ok();
+    let db_ms = db_start.elapsed().as_millis();
+    let db_label = format!(
+        "{} ({} ms)",
+        if db_ok {
+            lang.health_ok.as_str()
+        } else {
+            lang.health_down.as_str()
+        },
+        db_ms
+    );
+
+    let songbird_ready = songbird::get(ctx.serenity_context()).await.is_some();
+    let mut queue_tracks: Option<usize> = None;
+    if songbird_ready {
+        if let Some(guild_id) = ctx.guild_id() {
+            if let Some(manager) = songbird::get(ctx.serenity_context()).await {
+                if let Some(handler_lock) = manager.get(guild_id) {
+                    let handler = handler_lock.lock().await;
+                    queue_tracks = Some(handler.queue().current_queue().len());
+                }
+            }
+        }
+    }
+    let voice_label = format!(
+        "{}{}",
+        if songbird_ready {
+            lang.health_ok.as_str()
+        } else {
+            lang.health_down.as_str()
+        },
+        queue_tracks
+            .map(|count| format!("\n{}: {}", lang.health_queue, count))
+            .unwrap_or_default()
+    );
+
+    let llm_label = if llm::is_configured() {
+        let resting = llm::resting_report();
+        if resting.is_empty() {
+            format!(
+                "{} — {} {}",
+                lang.health_ok,
+                llm::chain_len(),
+                lang.model_label
+            )
+        } else {
+            format!(
+                "{} — {} {}\n{}",
+                lang.health_ok,
+                llm::chain_len(),
+                lang.model_label,
+                resting
+            )
+        }
+    } else {
+        lang.not_configured.clone()
+    };
+
+    let m = metrics::global();
+    let metrics_label = format!(
+        "{}\n{}\n{}",
+        lang.health_commands_fmt
+            .replacen("{}", &m.commands().to_string(), 1)
+            .replacen("{}", &m.command_failures().to_string(), 1),
+        lang.health_tts_fmt
+            .replacen("{}", &m.tts_requests().to_string(), 1)
+            .replacen("{}", &m.tts_cache_hits().to_string(), 1)
+            .replacen("{}", &m.tts_failures().to_string(), 1),
+        lang.health_llm_fmt
+            .replacen("{}", &m.llm_requests().to_string(), 1)
+            .replacen("{}", &m.llm_failures().to_string(), 1)
+    );
+
+    let breakdown = ctx.data().error_tracker.breakdown_summary();
+    let errors_label = if breakdown.is_empty() {
+        ctx.data().error_tracker.total_count().to_string()
+    } else {
+        format!(
+            "{}\n{}",
+            ctx.data().error_tracker.total_count(),
+            clip_label(&breakdown, 1024)
+        )
+    };
+
+    let embed = serenity::CreateEmbed::new()
+        .title(&lang.health_title)
+        .color(if db_ok && songbird_ready {
+            0x57F287
+        } else {
+            0xED4245
+        })
+        .field(&lang.health_db, db_label, true)
+        .field(&lang.health_voice, voice_label, true)
+        .field(&lang.health_llm, llm_label, false)
+        .field(
+            &lang.health_last_llm,
+            last_call_label(lang, m.last_llm_at()),
+            true,
+        )
+        .field(
+            &lang.health_last_tts,
+            last_call_label(lang, m.last_tts_at()),
+            true,
+        )
+        .field(&lang.health_metrics, metrics_label, false)
+        .field(&lang.health_errors, errors_label, false)
+        .timestamp(serenity::Timestamp::now());
+    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+        .await?;
+    Ok(())
+}
+
 /// Show bot statistics: database, cache, system resources, and uptime.
 #[poise::command(slash_command, user_cooldown = 10)]
 async fn stats(ctx: Context<'_>) -> Result<(), Error> {
-    log::info!("[GUILDID : {}] stats command invoked by user {}", ctx.guild_id().unwrap(), ctx.author().id);
+    log::info!(
+        "[GUILDID : {}] stats command invoked by user {}",
+        ctx.guild_id().unwrap(),
+        ctx.author().id
+    );
     ctx.defer_ephemeral().await?;
 
     // Database statistics
-    let db_stats = database::get_db_statistics(&ctx.data().db_pool).await.unwrap_or_else(|e| format!("Error: {}", e));
+    let db_stats = database::get_db_statistics(&ctx.data().db_pool)
+        .await
+        .unwrap_or_else(|e| format!("Error: {}", e));
 
     // TTS cache size (count MP3 files in audios/ directory)
     let cache_info: String = match tokio::fs::read_dir("audios").await {
@@ -2265,13 +3186,7 @@ async fn stats(ctx: Context<'_>) -> Result<(), Error> {
     let (cpu_usage, ram_usage) = SYSTEM_STATS.lock().unwrap().unwrap_or((0.0, 0.0));
 
     // Uptime — based on the module-level BOOT_TIME set once at startup.
-    let uptime: String = {
-        let boot = BOOT_TIME.get_or_init(std::time::Instant::now);
-        let elapsed = boot.elapsed();
-        let hours = elapsed.as_secs() / 3600;
-        let mins = (elapsed.as_secs() % 3600) / 60;
-        format!("{}h {}m", hours, mins)
-    };
+    let uptime = uptime_string();
 
     // LLM status
     let llm_status = if llm::is_configured() {
@@ -2294,13 +3209,29 @@ async fn stats(ctx: Context<'_>) -> Result<(), Error> {
         .field(&ctx.data().lang.stats_database, db_stats, false)
         .field(&ctx.data().lang.stats_cache, cache_info, true)
         .field(&ctx.data().lang.stats_uptime, uptime, true)
-        .field(&ctx.data().lang.stats_cpu, format!("{:.1}%", cpu_usage), true)
-        .field(&ctx.data().lang.stats_ram, format!("{:.1}%", ram_usage), true)
+        .field(
+            &ctx.data().lang.stats_cpu,
+            format!("{:.1}%", cpu_usage),
+            true,
+        )
+        .field(
+            &ctx.data().lang.stats_ram,
+            format!("{:.1}%", ram_usage),
+            true,
+        )
         .field(&ctx.data().lang.stats_llm, llm_status, true)
-        .field(&ctx.data().lang.stats_errors, ctx.data().error_tracker.total_count().to_string(), true);
+        .field(
+            &ctx.data().lang.stats_errors,
+            ctx.data().error_tracker.total_count().to_string(),
+            true,
+        );
     let breakdown = ctx.data().error_tracker.breakdown_summary();
     if !breakdown.is_empty() {
-        embed = embed.field(&ctx.data().lang.stats_error_breakdown, clip_label(&breakdown, 1024), false);
+        embed = embed.field(
+            &ctx.data().lang.stats_error_breakdown,
+            clip_label(&breakdown, 1024),
+            false,
+        );
     }
     let recent: Vec<String> = ctx
         .data()
@@ -2312,10 +3243,15 @@ async fn stats(ctx: Context<'_>) -> Result<(), Error> {
         .map(|(_ts, err)| clip_label(&format!("[{}] {}", err.kind(), err), 180))
         .collect();
     if !recent.is_empty() {
-        embed = embed.field(&ctx.data().lang.stats_recent_errors, recent.join("\n"), false);
+        embed = embed.field(
+            &ctx.data().lang.stats_recent_errors,
+            recent.join("\n"),
+            false,
+        );
     }
 
-    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true)).await?;
+    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+        .await?;
     Ok(())
 }
 
@@ -2329,28 +3265,28 @@ async fn help(ctx: Context<'_>) -> Result<(), Error> {
         .description(&lang.help_description)
         .color(0x5865F2);
 
-    let components = vec![
-        serenity::CreateActionRow::Buttons(vec![
-            serenity::CreateButton::new("help:voice")
-                .label(&lang.help_button_voice)
-                .style(serenity::ButtonStyle::Primary),
-            serenity::CreateButton::new("help:ai")
-                .label(&lang.help_button_ai)
-                .style(serenity::ButtonStyle::Primary),
-            serenity::CreateButton::new("help:admin")
-                .label(&lang.help_button_admin)
-                .style(serenity::ButtonStyle::Secondary),
-            serenity::CreateButton::new("help:all")
-                .label(&lang.help_button_all)
-                .style(serenity::ButtonStyle::Success),
-        ])
-    ];
+    let components = vec![serenity::CreateActionRow::Buttons(vec![
+        serenity::CreateButton::new("help:voice")
+            .label(&lang.help_button_voice)
+            .style(serenity::ButtonStyle::Primary),
+        serenity::CreateButton::new("help:ai")
+            .label(&lang.help_button_ai)
+            .style(serenity::ButtonStyle::Primary),
+        serenity::CreateButton::new("help:admin")
+            .label(&lang.help_button_admin)
+            .style(serenity::ButtonStyle::Secondary),
+        serenity::CreateButton::new("help:all")
+            .label(&lang.help_button_all)
+            .style(serenity::ButtonStyle::Success),
+    ])];
 
-    ctx.send(poise::CreateReply::default()
-        .embed(embed)
-        .components(components)
-        .ephemeral(true)
-    ).await?;
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .components(components)
+            .ephemeral(true),
+    )
+    .await?;
 
     Ok(())
 }
@@ -2369,50 +3305,86 @@ async fn createvoice(
     #[description = "File audio con 10-30 secondi di voce pulita (MP3 o WAV)"]
     sample: serenity::Attachment,
 ) -> Result<(), Error> {
-    log::info!("[GUILDID : {}] createvoice invoked by user {} name={}", ctx.guild_id().unwrap(), ctx.author().id, name);
+    log::info!(
+        "[GUILDID : {}] createvoice invoked by user {} name={}",
+        ctx.guild_id().unwrap(),
+        ctx.author().id,
+        name
+    );
     let lang = &ctx.data().lang;
 
     if !tts::voiceclone_configured() {
-        ctx.send(poise::CreateReply::default().content(&lang.vc_not_configured).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.vc_not_configured)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
     if !tts::is_valid_clone_name(name.trim()) {
-        ctx.send(poise::CreateReply::default().content(&lang.vc_invalid_name).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.vc_invalid_name)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
 
     ctx.defer_ephemeral().await?;
     let size = sample.size;
-    if size < 4_000 || size > 12_000_000 {
-        ctx.send(poise::CreateReply::default().content(&lang.vc_sample_invalid).ephemeral(true)).await?;
+    if !(4_000..=12_000_000).contains(&size) {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.vc_sample_invalid)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
     match sample.download().await {
         Ok(bytes) => {
             use base64::Engine as _;
             let audio_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            match tts::create_cloned_voice(name.trim(), &vc_owner(ctx.author().id), &audio_b64).await {
+            match tts::create_cloned_voice(name.trim(), &vc_owner(ctx.author().id), &audio_b64)
+                .await
+            {
                 Ok(()) => {
-                    let msg = lang.vc_created.replacen("{}", name.trim(), 1).replacen("{}", name.trim(), 1);
-                    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await?;
+                    let msg = lang.vc_created.replacen("{}", name.trim(), 1).replacen(
+                        "{}",
+                        name.trim(),
+                        1,
+                    );
+                    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+                        .await?;
                 }
                 Err(e) => {
                     let msg = if e.contains("already exists") {
                         lang.vc_exists.replacen("{}", name.trim(), 1)
-                    } else if e.contains("could not decode") || e.contains("too short") || e.contains("between 4KB") {
+                    } else if e.contains("could not decode")
+                        || e.contains("too short")
+                        || e.contains("between 4KB")
+                    {
                         lang.vc_sample_invalid.clone()
                     } else if e.contains("invalid voice name") {
                         lang.vc_invalid_name.clone()
                     } else {
                         lang.vc_error.replacen("{}", &e, 1)
                     };
-                    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await?;
+                    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+                        .await?;
                 }
             }
         }
         Err(e) => {
             log::error!("createvoice: sample download failed: {}", e);
-            ctx.send(poise::CreateReply::default().content(&lang.vc_sample_invalid).ephemeral(true)).await?;
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(&lang.vc_sample_invalid)
+                    .ephemeral(true),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -2421,15 +3393,29 @@ async fn createvoice(
 /// List all cloned voices registered on fish.audio.
 #[poise::command(slash_command, user_cooldown = 5)]
 async fn myvoices(ctx: Context<'_>) -> Result<(), Error> {
-    log::info!("[GUILDID : {}] myvoices invoked by user {}", ctx.guild_id().unwrap(), ctx.author().id);
+    log::info!(
+        "[GUILDID : {}] myvoices invoked by user {}",
+        ctx.guild_id().unwrap(),
+        ctx.author().id
+    );
     let lang = &ctx.data().lang;
     if !tts::voiceclone_configured() {
-        ctx.send(poise::CreateReply::default().content(&lang.vc_not_configured).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.vc_not_configured)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
     let voices = tts::list_cloned_voices().await.unwrap_or_default();
     if voices.is_empty() {
-        ctx.send(poise::CreateReply::default().content(&lang.vc_list_empty).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.vc_list_empty)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
     let me = vc_owner(ctx.author().id);
@@ -2441,11 +3427,11 @@ async fn myvoices(ctx: Context<'_>) -> Result<(), Error> {
         })
         .collect();
     let body = format!(
-        "{}\n🟢 = tua (your own) / ⚪ = other users\n{}",
-        lines.join("\n"),
-        if lines.len() > 25 { "" } else { "" }
+        "{}\n🟢 = tua (your own) / ⚪ = other users",
+        lines.join("\n")
     );
-    ctx.send(poise::CreateReply::default().content(body).ephemeral(true)).await?;
+    ctx.send(poise::CreateReply::default().content(body).ephemeral(true))
+        .await?;
     Ok(())
 }
 
@@ -2455,10 +3441,20 @@ async fn deletevoice(
     ctx: Context<'_>,
     #[description = "Nome della voce da eliminare"] name: String,
 ) -> Result<(), Error> {
-    log::info!("[GUILDID : {}] deletevoice invoked by user {} name={}", ctx.guild_id().unwrap(), ctx.author().id, name);
+    log::info!(
+        "[GUILDID : {}] deletevoice invoked by user {} name={}",
+        ctx.guild_id().unwrap(),
+        ctx.author().id,
+        name
+    );
     let lang = &ctx.data().lang;
     if !tts::voiceclone_configured() {
-        ctx.send(poise::CreateReply::default().content(&lang.vc_not_configured).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.vc_not_configured)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
     let name = name.trim();
@@ -2470,21 +3466,29 @@ async fn deletevoice(
     match voices.iter().find(|v| v.name == name) {
         None => {
             let msg = lang.vc_not_found.replacen("{}", name, 1);
-            ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await?;
+            ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+                .await?;
         }
         Some(v) => {
             if !is_admin && v.owner != vc_owner(ctx.author().id) {
-                ctx.send(poise::CreateReply::default().content(&lang.vc_owner_mismatch).ephemeral(true)).await?;
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(&lang.vc_owner_mismatch)
+                        .ephemeral(true),
+                )
+                .await?;
                 return Ok(());
             }
             match tts::delete_cloned_voice(name, &v.owner).await {
                 Ok(()) => {
                     let msg = lang.vc_deleted.replacen("{}", name, 1);
-                    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await?;
+                    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+                        .await?;
                 }
                 Err(e) => {
                     let msg = lang.vc_error.replacen("{}", &e, 1);
-                    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await?;
+                    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+                        .await?;
                 }
             }
         }
@@ -2522,11 +3526,22 @@ async fn clone(
     #[description = "L'utente da registrare"] user: serenity::UserId,
     #[description = "Nome della voce da salvare (sovrascrive se esiste)"] name: String,
 ) -> Result<(), Error> {
-    log::info!("[GUILDID : {}] clone (live) invoked by user {} target={} name={}", ctx.guild_id().unwrap(), ctx.author().id, user, name);
+    log::info!(
+        "[GUILDID : {}] clone (live) invoked by user {} target={} name={}",
+        ctx.guild_id().unwrap(),
+        ctx.author().id,
+        user,
+        name
+    );
     let lang = &ctx.data().lang;
 
     if !tts::voiceclone_configured() {
-        ctx.send(poise::CreateReply::default().content(&lang.vc_not_configured).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.vc_not_configured)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -2536,27 +3551,50 @@ async fn clone(
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok());
     let (is_owner, target_channel): (bool, Option<u64>) = {
-        let guild = ctx.guild().ok_or(ctx.data().lang.guild_not_found.as_str())?;
-        let tc = guild.voice_states.get(&user).and_then(|vs| vs.channel_id).map(|c| c.get());
+        let guild = ctx
+            .guild()
+            .ok_or(ctx.data().lang.guild_not_found.as_str())?;
+        let tc = guild
+            .voice_states
+            .get(&user)
+            .and_then(|vs| vs.channel_id)
+            .map(|c| c.get());
         let owner = is_clone_owner(ctx.author().id, guild.owner_id, configured_admin);
         (owner, tc)
     };
     if !is_owner {
-        ctx.send(poise::CreateReply::default().content(&lang.vc_clone_not_owner).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.vc_clone_not_owner)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
 
     let name = name.trim().to_string();
     if !tts::is_valid_clone_name(&name) {
-        ctx.send(poise::CreateReply::default().content(&lang.vc_invalid_name).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.vc_invalid_name)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
 
     // The bot must be connected to a voice channel.
     let guild_id = ctx.guild_id().unwrap();
-    let manager = songbird::get(ctx.serenity_context()).await.ok_or("Songbird not registered")?;
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .ok_or("Songbird not registered")?;
     let Some(handler_lock) = manager.get(guild_id) else {
-        ctx.send(poise::CreateReply::default().content(&lang.vc_clone_no_voice).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.vc_clone_no_voice)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
 
@@ -2569,7 +3607,12 @@ async fn clone(
     match (bot_channel, target_channel) {
         (Some(bc), Some(tc)) if bc == tc => {}
         _ => {
-            ctx.send(poise::CreateReply::default().content(&lang.vc_clone_user_not_in_channel).ephemeral(true)).await?;
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(&lang.vc_clone_user_not_in_channel)
+                    .ephemeral(true),
+            )
+            .await?;
             return Ok(());
         }
     }
@@ -2587,7 +3630,8 @@ async fn clone(
         let mut handler = handler_lock.lock().await;
         let cfg = {
             let mut c = handler.config().clone();
-            c.decode_mode = songbird::driver::DecodeMode::Decode(songbird::driver::DecodeConfig::default());
+            c.decode_mode =
+                songbird::driver::DecodeMode::Decode(songbird::driver::DecodeConfig::default());
             c
         };
         handler.set_config(cfg);
@@ -2596,31 +3640,44 @@ async fn clone(
         sink = std::sync::Arc::new(voice_capture::RecordSink {
             samples: std::sync::Mutex::new(Vec::new()),
             done: std::sync::atomic::AtomicBool::new(false),
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(voice_capture::MAX_RECORD_SECS),
+            deadline: std::time::Instant::now()
+                + std::time::Duration::from_secs(voice_capture::MAX_RECORD_SECS),
         });
 
         handler.add_global_event(
             songbird::events::Event::Core(songbird::events::CoreEvent::SpeakingStateUpdate),
-            voice_capture::SsrcTracker { map: ssrc_map.clone() },
+            voice_capture::SsrcTracker {
+                map: ssrc_map.clone(),
+            },
         );
         handler.add_global_event(
             songbird::events::Event::Core(songbird::events::CoreEvent::VoiceTick),
-            voice_capture::CaptureHandler { target_user: user.get(), sink: sink.clone(), ssrc_map },
+            voice_capture::CaptureHandler {
+                target_user: user.get(),
+                sink: sink.clone(),
+                ssrc_map,
+            },
         );
 
         // Notify the invoker and let the background recorder finish.
         let display_name = user.mention().to_string();
-        let msg = lang.vc_clone_recording
+        let msg = lang
+            .vc_clone_recording
             .replacen("{}", &display_name, 1)
-            .replacen("{}", &format!("{}", voice_capture::TARGET_SPEECH_SECS as u32), 1);
-        let reply = ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await?;
+            .replacen(
+                "{}",
+                &format!("{}", voice_capture::TARGET_SPEECH_SECS as u32),
+                1,
+            );
+        let reply = ctx
+            .send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
         // Grab the underlying message so the detached recorder task can edit
         // it with plain serenity (poise's ReplyHandle borrows the interaction).
         reply_message = match reply.message().await {
             Ok(m) => Some(m.into_owned()),
             Err(_) => None,
         };
-
     }
     // Spawn the recorder AFTER the Call guard is dropped (handler moved into
     // the task while nothing borrows it).
@@ -2648,6 +3705,7 @@ async fn clone(
 /// Background recorder loop: waits until the sink has enough speech (or the
 /// deadline hits), then encodes + uploads the sample to fish.audio
 /// fish.audio, reporting progress to the invoker's ephemeral reply.
+#[allow(clippy::too_many_arguments)]
 async fn voice_capture_finish(
     ctx: serenity::Context,
     reply_msg: Option<serenity::Message>,
@@ -2663,7 +3721,12 @@ async fn voice_capture_finish(
     // The finish task only needs the vc_clone_* strings; rebuild Lang from the
     // process-wide LANG env (same as Lang::new()).
     let lang = lang::Lang::new();
-    log::info!("clone: recorder started for '{}' (target {:.0}s speech, max {}s wall)", voice_name, target, voice_capture::MAX_RECORD_SECS);
+    log::info!(
+        "clone: recorder started for '{}' (target {:.0}s speech, max {}s wall)",
+        voice_name,
+        target,
+        voice_capture::MAX_RECORD_SECS
+    );
 
     let mut last_reported = 0.0f32;
     loop {
@@ -2679,18 +3742,32 @@ async fn voice_capture_finish(
         // diagnosable: if this never fires, no decoded PCM is reaching the
         // sink (SSRC mapping or decode-mode problem).
         if captured > 0.0 && last_reported == 0.0 {
-            log::info!("clone: first audio captured for '{}' ({:.1}s so far)", voice_name, captured);
+            log::info!(
+                "clone: first audio captured for '{}' ({:.1}s so far)",
+                voice_name,
+                captured
+            );
         }
         if captured >= target {
-            log::info!("clone: speech target reached for '{}' ({:.1}s), stopping capture", voice_name, captured);
+            log::info!(
+                "clone: speech target reached for '{}' ({:.1}s), stopping capture",
+                voice_name,
+                captured
+            );
             break;
         }
         if captured - last_reported >= 10.0 {
             last_reported = captured;
-            log::info!("clone: progress for '{}': {:.0}s / {:.0}s", voice_name, captured, target);
+            log::info!(
+                "clone: progress for '{}': {:.0}s / {:.0}s",
+                voice_name,
+                captured,
+                target
+            );
             // vc_clone_progress placeholders, in order: {:.0} captured secs,
             // {} target secs, {} display name.
-            let msg = lang.vc_clone_progress
+            let msg = lang
+                .vc_clone_progress
                 .replacen("{:.0}", &format!("{:.0}", captured), 1)
                 .replacen("{}", &format!("{}", target as u32), 1)
                 .replacen("{}", &target_display, 1);
@@ -2751,15 +3828,24 @@ async fn voice_capture_finish(
             return;
         }
     };
-    log::info!("clone: sample encoded for '{}' ({} bytes mp3), uploading to fish.audio", voice_name, mp3.len());
+    log::info!(
+        "clone: sample encoded for '{}' ({} bytes mp3), uploading to fish.audio",
+        voice_name,
+        mp3.len()
+    );
 
     use base64::Engine as _;
     let audio_b64 = base64::engine::general_purpose::STANDARD.encode(&mp3);
     // Overwrite semantics: the create API replaces an existing same-name voice.
     match tts::create_cloned_voice(&voice_name, &owner, &audio_b64).await {
         Ok(()) => {
-            log::info!("clone: live recording cloned into voice '{}' (guild {})", voice_name, guild_id);
-            let msg = lang.vc_created
+            log::info!(
+                "clone: live recording cloned into voice '{}' (guild {})",
+                voice_name,
+                guild_id
+            );
+            let msg = lang
+                .vc_created
                 .replacen("{}", &voice_name, 1)
                 .replacen("{}", &voice_name, 1);
             edit_or_post(&ctx, &reply_msg, guild_id, msg).await;
@@ -2785,10 +3871,15 @@ async fn edit_or_post(
     msg: String,
 ) {
     if let Some(mut m) = reply_msg.clone() {
-        if m.edit(ctx, serenity::EditMessage::new().content(&msg)).await.is_ok() {
+        if m.edit(ctx, serenity::EditMessage::new().content(&msg))
+            .await
+            .is_ok()
+        {
             return;
         }
-        log::warn!("clone: failed to edit the original reply message; falling back to a channel message");
+        log::warn!(
+            "clone: failed to edit the original reply message; falling back to a channel message"
+        );
     }
     // Resolve the channel id synchronously and drop the cache guard before
     // any await: CacheRef borrows cache internals and is !Send, which would
@@ -2813,17 +3904,27 @@ async fn volume(
     ctx: Context<'_>,
     #[description = "Volume level (0-100, default: 100)"] level: Option<i64>,
 ) -> Result<(), Error> {
-    log::info!("[GUILDID : {}] volume command invoked by user {}", ctx.guild_id().unwrap(), ctx.author().id);
+    log::info!(
+        "[GUILDID : {}] volume command invoked by user {}",
+        ctx.guild_id().unwrap(),
+        ctx.author().id
+    );
     check_speak_permission(ctx).await?;
     let guild_id = ctx.guild_id().unwrap();
     let level = level.unwrap_or(100).clamp(0, 100);
 
-    let manager = songbird::get(ctx.serenity_context()).await
+    let manager = songbird::get(ctx.serenity_context())
+        .await
         .ok_or("Songbird not registered")?;
     let handler_lock = match manager.get(guild_id) {
         Some(h) => h,
         None => {
-            ctx.send(poise::CreateReply::default().content(&ctx.data().lang.not_connected).ephemeral(true)).await?;
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(&ctx.data().lang.not_connected)
+                    .ephemeral(true),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -2838,12 +3939,26 @@ async fn volume(
     }
     set_guild_volume_in_memory(&ctx.data().volume, guild_id, volume);
     if let Err(e) = database::set_guild_volume(&ctx.data().db_pool, guild_id.get(), volume).await {
-        log::warn!("volume: failed to persist volume for guild {}: {}", guild_id, e);
+        log::warn!(
+            "volume: failed to persist volume for guild {}: {}",
+            guild_id,
+            e
+        );
     }
-    log::info!("[GUILDID : {}] volume set to {}% ({})", guild_id, level, volume);
+    log::info!(
+        "[GUILDID : {}] volume set to {}% ({})",
+        guild_id,
+        level,
+        volume
+    );
 
-    let msg = ctx.data().lang.volume_set.replacen("{}", &level.to_string(), 1);
-    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await?;
+    let msg = ctx
+        .data()
+        .lang
+        .volume_set
+        .replacen("{}", &level.to_string(), 1);
+    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+        .await?;
     Ok(())
 }
 
@@ -2857,7 +3972,12 @@ async fn audio(
         reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
         return Ok(());
     };
-    log::info!("[GUILDID : {}] audio command invoked by user {} with filename: {}", guild_id, ctx.author().id, audio.filename);
+    log::info!(
+        "[GUILDID : {}] audio command invoked by user {} with filename: {}",
+        guild_id,
+        ctx.author().id,
+        audio.filename
+    );
 
     // Run all lightweight validation before acknowledging the interaction so a
     // failure can be reported with a normal reply instead of leaving the user
@@ -2868,7 +3988,12 @@ async fn audio(
     }
 
     let allowed_extensions = ["mp3", "wav", "ogg", "m4a", "flac"];
-    let ext = audio.filename.split('.').next_back().unwrap_or("").to_lowercase();
+    let ext = audio
+        .filename
+        .split('.')
+        .next_back()
+        .unwrap_or("")
+        .to_lowercase();
     if !allowed_extensions.contains(&ext.as_str()) {
         reply_error(ctx, ctx.data().lang.invalid_extension.clone()).await;
         return Ok(());
@@ -2882,27 +4007,48 @@ async fn audio(
         .unwrap_or(25);
     let max_size_bytes = max_size_mb * 1024 * 1024;
     if u64::from(audio.size) > max_size_bytes {
-        log::warn!("[GUILDID : {}] audio - file too large: {} bytes (limit {})", guild_id, audio.size, max_size_bytes);
-        let msg = ctx.data().lang.file_too_large.replacen("{}", &max_size_mb.to_string(), 1);
+        log::warn!(
+            "[GUILDID : {}] audio - file too large: {} bytes (limit {})",
+            guild_id,
+            audio.size,
+            max_size_bytes
+        );
+        let msg = ctx
+            .data()
+            .lang
+            .file_too_large
+            .replacen("{}", &max_size_mb.to_string(), 1);
         reply_error(ctx, msg).await;
         return Ok(());
     }
 
-    let Some(channel_id) = ctx
-        .guild()
-        .and_then(|guild| guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id))
-    else {
+    let Some(channel_id) = ctx.guild().and_then(|guild| {
+        guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|vs| vs.channel_id)
+    }) else {
         reply_error(ctx, ctx.data().lang.must_be_in_voice.clone()).await;
         return Ok(());
     };
 
     ctx.defer_ephemeral().await?;
-    let reply = ctx.send(poise::CreateReply::default().content(&ctx.data().lang.processing).ephemeral(true)).await?;
+    let reply = ctx
+        .send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.processing)
+                .ephemeral(true),
+        )
+        .await?;
 
     // Smart voice connection: never interrupt playback in another channel and
     // never play in the wrong channel — report Busy instead.
     if let Err(e) = connect_bot_by_voice_client(ctx, channel_id, ctx.author().id).await {
-        log::warn!("[GUILDID : {}] audio - voice connect failed: {}", guild_id, e);
+        log::warn!(
+            "[GUILDID : {}] audio - voice connect failed: {}",
+            guild_id,
+            e
+        );
         reply_edit(ctx, &reply, e.to_string()).await;
         return Ok(());
     }
@@ -2926,7 +4072,11 @@ async fn audio(
         return Ok(());
     }
 
-    log::info!("[GUILDID : {}] audio - filename: {}", guild_id, audio.filename);
+    log::info!(
+        "[GUILDID : {}] audio - filename: {}",
+        guild_id,
+        audio.filename
+    );
 
     // Compute queue metrics once and reuse for both the initial and final message
     // so the user sees consistent values (sysinfo CPU/RAM can fluctuate between calls).
@@ -2940,7 +4090,7 @@ async fn audio(
     // Prefix with a UUID to prevent concurrent uploads with the same filename
     // from overwriting each other's temp file while playback is in progress.
     let file_path = format!("{}/{}_{}", temp_dir, uuid::Uuid::new_v4(), safe_filename);
-    
+
     // Download the attachment with proper error handling. Use the shared
     // IPv4-only client and enforce the size cap while streaming as well as on
     // the declared size (above).
@@ -2949,45 +4099,77 @@ async fn audio(
         Ok(resp) => {
             let declared = resp.content_length();
             if declared.is_some_and(|len| len as usize > max_size_bytes as usize) {
-                log::warn!("[GUILDID : {}] audio - content-length exceeds limit: {:?}", guild_id, declared);
-                let msg = ctx.data().lang.file_too_large.replacen("{}", &max_size_mb.to_string(), 1);
+                log::warn!(
+                    "[GUILDID : {}] audio - content-length exceeds limit: {:?}",
+                    guild_id,
+                    declared
+                );
+                let msg =
+                    ctx.data()
+                        .lang
+                        .file_too_large
+                        .replacen("{}", &max_size_mb.to_string(), 1);
                 reply_edit(ctx, &reply, msg).await;
                 return Ok(());
             }
             match read_response_capped(resp, max_size_bytes as usize).await {
                 Ok(b) => b,
                 Err("too_large") => {
-                    let msg = ctx.data().lang.file_too_large.replacen("{}", &max_size_mb.to_string(), 1);
+                    let msg =
+                        ctx.data()
+                            .lang
+                            .file_too_large
+                            .replacen("{}", &max_size_mb.to_string(), 1);
                     reply_edit(ctx, &reply, msg).await;
                     return Ok(());
                 }
                 Err(_) => {
-                    log::error!("[GUILDID : {}] audio - failed to read attachment bytes", guild_id);
+                    log::error!(
+                        "[GUILDID : {}] audio - failed to read attachment bytes",
+                        guild_id
+                    );
                     reply_edit(ctx, &reply, ctx.data().lang.audio_download_failed.clone()).await;
                     return Ok(());
                 }
             }
         }
         Err(e) => {
-            log::error!("[GUILDID : {}] audio - failed to download attachment: {}", guild_id, e);
+            log::error!(
+                "[GUILDID : {}] audio - failed to download attachment: {}",
+                guild_id,
+                e
+            );
             reply_edit(ctx, &reply, ctx.data().lang.audio_download_failed.clone()).await;
             return Ok(());
         }
     };
 
     if bytes.is_empty() {
-        log::warn!("[GUILDID : {}] audio - downloaded attachment is empty", guild_id);
+        log::warn!(
+            "[GUILDID : {}] audio - downloaded attachment is empty",
+            guild_id
+        );
         reply_edit(ctx, &reply, ctx.data().lang.audio_download_failed.clone()).await;
         return Ok(());
     }
 
     if let Err(e) = tokio::fs::create_dir_all(&temp_dir).await {
-        log::error!("[GUILDID : {}] audio - failed to create temp dir {}: {}", guild_id, temp_dir, e);
+        log::error!(
+            "[GUILDID : {}] audio - failed to create temp dir {}: {}",
+            guild_id,
+            temp_dir,
+            e
+        );
         reply_edit(ctx, &reply, ctx.data().lang.audio_download_failed.clone()).await;
         return Ok(());
     }
     if let Err(e) = tokio::fs::write(&file_path, &bytes).await {
-        log::error!("[GUILDID : {}] audio - failed to write temp file {}: {}", guild_id, file_path, e);
+        log::error!(
+            "[GUILDID : {}] audio - failed to write temp file {}: {}",
+            guild_id,
+            file_path,
+            e
+        );
         reply_edit(ctx, &reply, ctx.data().lang.audio_download_failed.clone()).await;
         return Ok(());
     }
@@ -3013,16 +4195,25 @@ async fn audio(
     // as "Unknown interaction" — the audio already played successfully.
     let response_content = format!("{}{}", ctx.data().lang.audio_playback, queue_status);
 
-    match reply.edit(ctx, poise::CreateReply::default()
-        .content(&response_content)
-        .components(components)
-        .ephemeral(true)
-    ).await {
+    match reply
+        .edit(
+            ctx,
+            poise::CreateReply::default()
+                .content(&response_content)
+                .components(components)
+                .ephemeral(true),
+        )
+        .await
+    {
         Ok(_) => {}
         Err(e) => {
             let e_str = e.to_string();
-            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged") {
-                log::debug!("audio: reply.edit failed (interaction expired, audio already played): {}", e_str);
+            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged")
+            {
+                log::debug!(
+                    "audio: reply.edit failed (interaction expired, audio already played): {}",
+                    e_str
+                );
             } else {
                 log::warn!("audio: reply.edit failed: {}", e_str);
             }
@@ -3126,11 +4317,21 @@ async fn soundboard(
     );
 
     if search.trim().is_empty() {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.sb_search_required).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.sb_search_required)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
     if search.trim().chars().count() > 200 {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.sb_query_too_long).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.sb_query_too_long)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3141,7 +4342,12 @@ async fn soundboard(
         effect
     };
     if !crate::audio_effects::is_valid_effect(&actual_effect) {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.invalid_effect).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.invalid_effect)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3153,7 +4359,12 @@ async fn soundboard(
     let items = match soundboard::search(search.trim()).await {
         Ok(items) => items,
         Err(e) => {
-            ctx.send(poise::CreateReply::default().content(&format!("⚠️ {}", e)).ephemeral(true)).await?;
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(format!("⚠️ {}", e))
+                    .ephemeral(true),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -3175,7 +4386,11 @@ async fn soundboard(
         // capacity evict the oldest so memory stays bounded.
         sessions.retain(|_, s| now.duration_since(s.created_at) < soundboard::SESSION_TTL);
         if sessions.len() >= soundboard::MAX_SESSIONS {
-            if let Some(oldest) = sessions.iter().min_by_key(|(_, s)| s.created_at).map(|(k, _)| k.clone()) {
+            if let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, s)| s.created_at)
+                .map(|(k, _)| k.clone())
+            {
                 sessions.remove(&oldest);
             }
         }
@@ -3188,7 +4403,13 @@ async fn soundboard(
         soundboard_view(session, &session_id, &ctx.data().lang)
     };
 
-    ctx.send(poise::CreateReply::default().embed(embed).components(rows).ephemeral(true)).await?;
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .components(rows)
+            .ephemeral(true),
+    )
+    .await?;
     Ok(())
 }
 
@@ -3214,7 +4435,8 @@ async fn play_soundboard_item(
     // Verify the bot has connect + speak permission in the target channel so a
     // permission failure gives a clear message instead of a silent failed join.
     let has_perms = match channel_id.to_channel(ctx).await {
-        Ok(serenity::Channel::Guild(gc)) => {
+        Ok(serenity::Channel::Guild(gc)) =>
+        {
             #[allow(deprecated)]
             gc.permissions_for_user(&ctx.cache, ctx.cache.current_user().id)
                 .map(|p| p.connect() && p.speak())
@@ -3235,7 +4457,9 @@ async fn play_soundboard_item(
         let mut current = None;
         if let Some(handler) = manager.get(guild_id) {
             let h = handler.lock().await;
-            current = h.current_channel().map(|c| serenity::ChannelId::new(c.0.get()));
+            current = h
+                .current_channel()
+                .map(|c| serenity::ChannelId::new(c.0.get()));
         }
         current
     };
@@ -3251,7 +4475,9 @@ async fn play_soundboard_item(
                 .map(|g| {
                     g.voice_states
                         .values()
-                        .filter(|vs| vs.channel_id == Some(c) && vs.user_id != ctx.cache.current_user().id)
+                        .filter(|vs| {
+                            vs.channel_id == Some(c) && vs.user_id != ctx.cache.current_user().id
+                        })
                         .count()
                 })
                 .unwrap_or(0);
@@ -3292,7 +4518,8 @@ async fn play_soundboard_item(
     tokio::fs::create_dir_all(&cache_dir)
         .await
         .map_err(|e| lang.sb_cache_failed.replacen("{}", &e.to_string(), 1))?;
-    let cache_path = format!("{}/{}.mp3", cache_dir, format!("{:x}", md5::compute(url.as_bytes())));
+    let url_hash = format!("{:x}", md5::compute(url.as_bytes()));
+    let cache_path = format!("{}/{}.mp3", cache_dir, url_hash);
 
     // Ensure the plain audio is cached (download only on a cache miss, or when
     // the cached entry is not real audio — e.g. an error page a previous build
@@ -3343,14 +4570,17 @@ async fn play_soundboard_item(
             "{}/sb_eff_{}_{}.mp3",
             temp_dir,
             uuid::Uuid::new_v4().simple(),
-            format!("{:x}", md5::compute(url.as_bytes()))
+            url_hash
         );
         let bytes = tokio::fs::read(&cache_path)
             .await
             .map_err(|e| lang.sb_read_failed.replacen("{}", &e.to_string(), 1))?;
         crate::audio_effects::compress_and_save_mp3_with_effect(bytes, &temp_path, effect)
             .await
-            .map_err(|e| lang.sb_apply_effect_failed.replacen("{}", &e.to_string(), 1))?;
+            .map_err(|e| {
+                lang.sb_apply_effect_failed
+                    .replacen("{}", &e.to_string(), 1)
+            })?;
         (temp_path, true)
     };
 
@@ -3369,7 +4599,7 @@ async fn play_soundboard_item(
             attach_temp_cleanup(&track, &play_path);
             schedule_temp_fallback_cleanup(&play_path, 6 * 60 * 60);
         }
-        register_track_meta(&track, "Soundboard", "MyInstants");
+        register_track_meta_with_path(&track, "Soundboard", "MyInstants", &play_path, guild_id);
     }
 
     Ok(lang.sb_playing.clone())
@@ -3439,23 +4669,43 @@ async fn toggle_eavesdrop(ctx: Context<'_>, enable: bool) -> Result<(), Error> {
     ctx.defer_ephemeral().await?;
     let action = if enable { "enable" } else { "disable" };
     let guild_id = ctx.guild_id().unwrap();
-    log::info!("[GUILDID : {}] {} command invoked by user {}", guild_id, action, ctx.author().id);
+    log::info!(
+        "[GUILDID : {}] {} command invoked by user {}",
+        guild_id,
+        action,
+        ctx.author().id
+    );
     let lang = &ctx.data().lang;
 
     // Voice recording/eavesdropping is privacy-sensitive: only server
     // owner/admins may turn it on or off.
     if !is_server_admin(ctx, guild_id).await {
-        ctx.send(poise::CreateReply::default().content(&lang.access_admin_only).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.access_admin_only)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
 
     match voice_eavesdrop::set_enabled(enable).await {
         Some(_) => {
-            let msg = if enable { &lang.eavesdrop_enabled } else { &lang.eavesdrop_disabled };
-            ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await?;
+            let msg = if enable {
+                &lang.eavesdrop_enabled
+            } else {
+                &lang.eavesdrop_disabled
+            };
+            ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+                .await?;
         }
         None => {
-            ctx.send(poise::CreateReply::default().content(&lang.eavesdrop_not_ready).ephemeral(true)).await?;
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(&lang.eavesdrop_not_ready)
+                    .ephemeral(true),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -3490,7 +4740,8 @@ async fn eavesdrop(
                 Some(false) => lang.eavesdrop_status_off.clone(),
                 None => lang.eavesdrop_not_ready.clone(),
             };
-            ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await?;
+            ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+                .await?;
             Ok(())
         }
     }
@@ -3503,13 +4754,23 @@ async fn restart(ctx: Context<'_>) -> Result<(), Error> {
         reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
         return Ok(());
     };
-    log::info!("[GUILDID : {}] restart command invoked by user {}", guild_id, ctx.author().id);
+    log::info!(
+        "[GUILDID : {}] restart command invoked by user {}",
+        guild_id,
+        ctx.author().id
+    );
     let admin_id = env::var("ADMIN_ID").unwrap_or_default();
     let env_guild_id = env::var("GUILD_ID").unwrap_or_default();
 
     ctx.defer_ephemeral().await?;
     // Create reply early so all subsequent messages edit the deferred response
-    let reply = ctx.send(poise::CreateReply::default().content(&ctx.data().lang.processing).ephemeral(true)).await?;
+    let reply = ctx
+        .send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.processing)
+                .ephemeral(true),
+        )
+        .await?;
 
     if guild_id.to_string() != env_guild_id || ctx.author().id.to_string() != admin_id {
         reply_edit(ctx, &reply, ctx.data().lang.admin_parent_server.clone()).await;
@@ -3537,11 +4798,22 @@ async fn rename(
         reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
         return Ok(());
     };
-    log::info!("[GUILDID : {}] rename command invoked by user {} with name: {}", guild_id, ctx.author().id, name);
+    log::info!(
+        "[GUILDID : {}] rename command invoked by user {} with name: {}",
+        guild_id,
+        ctx.author().id,
+        name
+    );
 
     ctx.defer_ephemeral().await?;
     // Create reply early so all subsequent messages edit the deferred response
-    let reply = ctx.send(poise::CreateReply::default().content(&ctx.data().lang.processing).ephemeral(true)).await?;
+    let reply = ctx
+        .send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.processing)
+                .ephemeral(true),
+        )
+        .await?;
 
     // Verify admin permissions (same check as /restart and /avatar)
     let admin_id = env::var("ADMIN_ID").unwrap_or_default();
@@ -3561,10 +4833,19 @@ async fn rename(
     }
     match guild_id.edit_nickname(ctx.http(), Some(&name)).await {
         Ok(_) => {
-            reply_edit(ctx, &reply, ctx.data().lang.nickname_changed.replacen("{}", &name, 1)).await;
+            reply_edit(
+                ctx,
+                &reply,
+                ctx.data().lang.nickname_changed.replacen("{}", &name, 1),
+            )
+            .await;
         }
         Err(e) => {
-            log::error!("[GUILDID : {}] rename - failed to set nickname: {}", guild_id, e);
+            log::error!(
+                "[GUILDID : {}] rename - failed to set nickname: {}",
+                guild_id,
+                e
+            );
             reply_edit(ctx, &reply, ctx.data().lang.discord_api_error.clone()).await;
         }
     }
@@ -3608,7 +4889,9 @@ async fn bot_has_guild_permissions(
                     role.id == serenity::RoleId::new(guild_id.get())
                         || member_roles.contains(&role.id)
                 })
-                .fold(serenity::Permissions::empty(), |acc, role| acc | role.permissions);
+                .fold(serenity::Permissions::empty(), |acc, role| {
+                    acc | role.permissions
+                });
             return perms.administrator() || perms.contains(required);
         }
     }
@@ -3630,8 +4913,7 @@ async fn bot_has_guild_permissions(
                                 || member_roles.contains(&role.id)
                         })
                         .any(|role| {
-                            role.permissions.administrator()
-                                || role.permissions.contains(required)
+                            role.permissions.administrator() || role.permissions.contains(required)
                         })
                 }
                 Err(e) => {
@@ -3645,6 +4927,110 @@ async fn bot_has_guild_permissions(
             false
         }
     }
+}
+
+/// Highest role position among a member's roles (including @everyone).
+fn highest_role_position(
+    roles: &std::collections::HashMap<serenity::RoleId, serenity::Role>,
+    member_roles: &[serenity::RoleId],
+    everyone_id: serenity::RoleId,
+) -> i64 {
+    member_roles
+        .iter()
+        .filter_map(|id| roles.get(id))
+        .map(|role| role.position as i64)
+        .chain(roles.get(&everyone_id).map(|role| role.position as i64))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Whether the bot outranks the target member in the role hierarchy.
+/// Returns `None` when the target could not be resolved (let the action report
+/// the more specific "member not found" error).
+async fn bot_outranks_member(
+    ctx: &serenity::Context,
+    guild_id: serenity::GuildId,
+    target_id: serenity::UserId,
+) -> Option<bool> {
+    let bot_id = ctx.cache.current_user().id;
+    if bot_id == target_id {
+        return Some(true);
+    }
+    let cached = ctx.cache.guild(guild_id).map(|guild| {
+        (
+            Some(guild.owner_id),
+            guild.roles.clone(),
+            guild.members.get(&bot_id).cloned(),
+            guild.members.get(&target_id).cloned(),
+        )
+    });
+    let (owner_id, roles, bot_member, target_member) = match cached {
+        Some((owner, roles, bot_m, target_m)) => (owner, roles, bot_m, target_m),
+        None => {
+            let owner = ctx
+                .http
+                .get_guild(guild_id)
+                .await
+                .ok()
+                .map(|guild| guild.owner_id);
+            let roles = match ctx.http.get_guild_roles(guild_id).await {
+                Ok(roles) => roles.into_iter().map(|role| (role.id, role)).collect(),
+                Err(e) => {
+                    log::warn!("bot_outranks_member: role lookup failed: {}", e);
+                    return None;
+                }
+            };
+            let bot_member = ctx.http.get_member(guild_id, bot_id).await.ok();
+            let target_member = ctx.http.get_member(guild_id, target_id).await.ok();
+            (owner, roles, bot_member, target_member)
+        }
+    };
+    if owner_id == Some(bot_id) {
+        return Some(true);
+    }
+    if owner_id == Some(target_id) {
+        return Some(false);
+    }
+    let bot_member = match bot_member {
+        Some(member) => member,
+        None => match ctx.http.get_member(guild_id, bot_id).await {
+            Ok(member) => member,
+            Err(e) => {
+                log::warn!("bot_outranks_member: bot member lookup failed: {}", e);
+                return None;
+            }
+        },
+    };
+    let target_member = match target_member {
+        Some(member) => member,
+        None => match ctx.http.get_member(guild_id, target_id).await {
+            Ok(member) => member,
+            Err(_) => return None,
+        },
+    };
+    let everyone_id = serenity::RoleId::new(guild_id.get());
+    let bot_position = highest_role_position(&roles, &bot_member.roles, everyone_id);
+    let target_position = highest_role_position(&roles, &target_member.roles, everyone_id);
+    Some(bot_position > target_position)
+}
+
+/// Reply and return `true` when the bot cannot act on the target due to role
+/// hierarchy (the target is the owner or has a role at least as high as the bot).
+async fn hierarchy_blocked(
+    ctx: Context<'_>,
+    guild_id: serenity::GuildId,
+    target_id: serenity::UserId,
+) -> Result<bool, Error> {
+    if bot_outranks_member(ctx.serenity_context(), guild_id, target_id).await == Some(false) {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.member_hierarchy_error)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Map a Discord API error from a member action to a user-friendly language string.
@@ -3676,15 +5062,24 @@ async fn apply_member_nickname(
     }
 
     if let Err(e) = guild_id.member(http, target_id).await {
-        log::warn!("nickname: member {} lookup failed in guild {}: {}", target_id, guild_id, e);
+        log::warn!(
+            "nickname: member {} lookup failed in guild {}: {}",
+            target_id,
+            guild_id,
+            e
+        );
         return lang.member_not_found.clone();
     }
 
     let edit = serenity::builder::EditMember::new().nickname(trimmed);
-    match http.edit_member(guild_id, target_id, &edit, Some("Member nickname change")).await {
+    match http
+        .edit_member(guild_id, target_id, &edit, Some("Member nickname change"))
+        .await
+    {
         Ok(_) => {
             if trimmed.is_empty() {
-                lang.member_nickname_reset.replacen("{}", &target_id.mention().to_string(), 1)
+                lang.member_nickname_reset
+                    .replacen("{}", &target_id.mention().to_string(), 1)
             } else {
                 lang.member_nickname_changed
                     .replacen("{}", &target_id.mention().to_string(), 1)
@@ -3692,7 +5087,12 @@ async fn apply_member_nickname(
             }
         }
         Err(e) => {
-            log::error!("nickname: failed to rename {} in guild {}: {}", target_id, guild_id, e);
+            log::error!(
+                "nickname: failed to rename {} in guild {}: {}",
+                target_id,
+                guild_id,
+                e
+            );
             member_action_error(lang, &e)
         }
     }
@@ -3711,7 +5111,10 @@ async fn move_member_to_voice(
         let Some(guild) = cache.guild(guild_id) else {
             return lang.guild_not_found.clone();
         };
-        let current = guild.voice_states.get(&target_id).and_then(|vs| vs.channel_id);
+        let current = guild
+            .voice_states
+            .get(&target_id)
+            .and_then(|vs| vs.channel_id);
         let destination = guild
             .channels
             .get(&channel_id)
@@ -3731,15 +5134,29 @@ async fn move_member_to_voice(
     }
 
     let edit = serenity::builder::EditMember::new().voice_channel(channel_id);
-    match http.edit_member(guild_id, target_id, &edit, Some("Member voice move")).await {
+    match http
+        .edit_member(guild_id, target_id, &edit, Some("Member voice move"))
+        .await
+    {
         Ok(_) => {
-            log::info!("move: moved {} to channel {} in guild {}", target_id, channel_id, guild_id);
+            log::info!(
+                "move: moved {} to channel {} in guild {}",
+                target_id,
+                channel_id,
+                guild_id
+            );
             lang.member_moved
                 .replacen("{}", &target_id.mention().to_string(), 1)
                 .replacen("{}", &destination_name, 1)
         }
         Err(e) => {
-            log::error!("move: failed to move {} to channel {} in guild {}: {}", target_id, channel_id, guild_id, e);
+            log::error!(
+                "move: failed to move {} to channel {} in guild {}: {}",
+                target_id,
+                channel_id,
+                guild_id,
+                e
+            );
             member_action_error(lang, &e)
         }
     }
@@ -3756,15 +5173,37 @@ async fn nickname(
     new_nickname: Option<String>,
 ) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     log::info!(
         "[GUILDID : {}] nickname command invoked by user {} on {}: {:?}",
-        guild_id, ctx.author().id, user.id, new_nickname
+        guild_id,
+        ctx.author().id,
+        user.id,
+        new_nickname
     );
-    if !bot_has_guild_permissions(ctx.serenity_context(), guild_id, serenity::Permissions::MANAGE_NICKNAMES).await {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.member_missing_permissions).ephemeral(true)).await?;
+    if !bot_has_guild_permissions(
+        ctx.serenity_context(),
+        guild_id,
+        serenity::Permissions::MANAGE_NICKNAMES,
+    )
+    .await
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.member_missing_permissions)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if hierarchy_blocked(ctx, guild_id, user.id).await? {
         return Ok(());
     }
     let message = apply_member_nickname(
@@ -3773,8 +5212,14 @@ async fn nickname(
         guild_id,
         user.id,
         new_nickname.as_deref(),
-    ).await;
-    ctx.send(poise::CreateReply::default().content(message).ephemeral(true)).await?;
+    )
+    .await;
+    ctx.send(
+        poise::CreateReply::default()
+            .content(message)
+            .ephemeral(true),
+    )
+    .await?;
     Ok(())
 }
 
@@ -3787,24 +5232,55 @@ async fn rename_user(
     use poise::Modal as _;
 
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     let lang = &ctx.data().lang;
-    if !bot_has_guild_permissions(ctx.serenity_context(), guild_id, serenity::Permissions::MANAGE_NICKNAMES).await {
-        ctx.send(poise::CreateReply::default().content(&lang.member_missing_permissions).ephemeral(true)).await?;
+    if !bot_has_guild_permissions(
+        ctx.serenity_context(),
+        guild_id,
+        serenity::Permissions::MANAGE_NICKNAMES,
+    )
+    .await
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.member_missing_permissions)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if hierarchy_blocked(poise::Context::Application(ctx), guild_id, user.id).await? {
         return Ok(());
     }
     let member = match guild_id.member(ctx.http(), user.id).await {
         Ok(member) => member,
         Err(e) => {
-            log::warn!("rename_user: member {} lookup failed in guild {}: {}", user.id, guild_id, e);
-            ctx.send(poise::CreateReply::default().content(&lang.member_not_found).ephemeral(true)).await?;
+            log::warn!(
+                "rename_user: member {} lookup failed in guild {}: {}",
+                user.id,
+                guild_id,
+                e
+            );
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(&lang.member_not_found)
+                    .ephemeral(true),
+            )
+            .await?;
             return Ok(());
         }
     };
     let current = member.nick.unwrap_or_else(|| user.name.clone());
-    let defaults = RenameUserModal { nickname: Some(current) };
+    let defaults = RenameUserModal {
+        nickname: Some(current),
+    };
     let Some(modal) = RenameUserModal::execute_with_defaults(ctx, defaults).await? else {
         return Ok(());
     };
@@ -3814,8 +5290,14 @@ async fn rename_user(
         guild_id,
         user.id,
         modal.nickname.as_deref(),
-    ).await;
-    ctx.send(poise::CreateReply::default().content(message).ephemeral(true)).await?;
+    )
+    .await;
+    ctx.send(
+        poise::CreateReply::default()
+            .content(message)
+            .ephemeral(true),
+    )
+    .await?;
     Ok(())
 }
 
@@ -3829,15 +5311,37 @@ async fn move_user(
     channel: serenity::GuildChannel,
 ) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     log::info!(
         "[GUILDID : {}] move command invoked by user {} on {} -> {}",
-        guild_id, ctx.author().id, user.id, channel.id
+        guild_id,
+        ctx.author().id,
+        user.id,
+        channel.id
     );
-    if !bot_has_guild_permissions(ctx.serenity_context(), guild_id, serenity::Permissions::MOVE_MEMBERS).await {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.member_missing_permissions).ephemeral(true)).await?;
+    if !bot_has_guild_permissions(
+        ctx.serenity_context(),
+        guild_id,
+        serenity::Permissions::MOVE_MEMBERS,
+    )
+    .await
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.member_missing_permissions)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if hierarchy_blocked(ctx, guild_id, user.id).await? {
         return Ok(());
     }
     let message = move_member_to_voice(
@@ -3847,8 +5351,14 @@ async fn move_user(
         guild_id,
         user.id,
         channel.id,
-    ).await;
-    ctx.send(poise::CreateReply::default().content(message).ephemeral(true)).await?;
+    )
+    .await;
+    ctx.send(
+        poise::CreateReply::default()
+            .content(message)
+            .ephemeral(true),
+    )
+    .await?;
     Ok(())
 }
 
@@ -3856,12 +5366,31 @@ async fn move_user(
 #[poise::command(context_menu_command = "Sposta utente", user_cooldown = 2)]
 async fn move_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     let lang = &ctx.data().lang;
-    if !bot_has_guild_permissions(ctx.serenity_context(), guild_id, serenity::Permissions::MOVE_MEMBERS).await {
-        ctx.send(poise::CreateReply::default().content(&lang.member_missing_permissions).ephemeral(true)).await?;
+    if !bot_has_guild_permissions(
+        ctx.serenity_context(),
+        guild_id,
+        serenity::Permissions::MOVE_MEMBERS,
+    )
+    .await
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.member_missing_permissions)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if hierarchy_blocked(ctx, guild_id, user.id).await? {
         return Ok(());
     }
 
@@ -3880,15 +5409,30 @@ async fn move_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<(), Er
         })
     };
     let Some((in_voice, has_voice_channels)) = state else {
-        ctx.send(poise::CreateReply::default().content(&lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     if !in_voice {
-        ctx.send(poise::CreateReply::default().content(&lang.member_not_in_voice).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.member_not_in_voice)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
     if !has_voice_channels {
-        ctx.send(poise::CreateReply::default().content(&lang.member_no_voice_channels).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.member_no_voice_channels)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3909,7 +5453,8 @@ async fn move_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<(), Er
             .content(content)
             .components(components)
             .ephemeral(true),
-    ).await?;
+    )
+    .await?;
     Ok(())
 }
 
@@ -3936,13 +5481,26 @@ async fn disconnect_member_from_voice(
     }
 
     let edit = serenity::builder::EditMember::new().disconnect_member();
-    match http.edit_member(guild_id, target_id, &edit, Some("Member voice disconnect")).await {
+    match http
+        .edit_member(guild_id, target_id, &edit, Some("Member voice disconnect"))
+        .await
+    {
         Ok(_) => {
-            log::info!("disconnect: disconnected {} from voice in guild {}", target_id, guild_id);
-            lang.member_disconnected.replacen("{}", &target_id.mention().to_string(), 1)
+            log::info!(
+                "disconnect: disconnected {} from voice in guild {}",
+                target_id,
+                guild_id
+            );
+            lang.member_disconnected
+                .replacen("{}", &target_id.mention().to_string(), 1)
         }
         Err(e) => {
-            log::error!("disconnect: failed to disconnect {} in guild {}: {}", target_id, guild_id, e);
+            log::error!(
+                "disconnect: failed to disconnect {} in guild {}: {}",
+                target_id,
+                guild_id,
+                e
+            );
             member_action_error(lang, &e)
         }
     }
@@ -3955,25 +5513,47 @@ async fn disconnect_user(
     #[description = "Utente da disconnettere"] user: serenity::User,
 ) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     log::info!(
         "[GUILDID : {}] disconnect command invoked by user {} on {}",
-        guild_id, ctx.author().id, user.id
+        guild_id,
+        ctx.author().id,
+        user.id
     );
-    if !bot_has_guild_permissions(ctx.serenity_context(), guild_id, serenity::Permissions::MOVE_MEMBERS).await {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.member_missing_permissions).ephemeral(true)).await?;
+    if !bot_has_guild_permissions(
+        ctx.serenity_context(),
+        guild_id,
+        serenity::Permissions::MOVE_MEMBERS,
+    )
+    .await
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.member_missing_permissions)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
-    let message = disconnect_member_from_voice(
-        ctx.cache(),
-        ctx.http(),
-        &ctx.data().lang,
-        guild_id,
-        user.id,
-    ).await;
-    ctx.send(poise::CreateReply::default().content(message).ephemeral(true)).await?;
+    if hierarchy_blocked(ctx, guild_id, user.id).await? {
+        return Ok(());
+    }
+    let message =
+        disconnect_member_from_voice(ctx.cache(), ctx.http(), &ctx.data().lang, guild_id, user.id)
+            .await;
+    ctx.send(
+        poise::CreateReply::default()
+            .content(message)
+            .ephemeral(true),
+    )
+    .await?;
     Ok(())
 }
 
@@ -3981,25 +5561,47 @@ async fn disconnect_user(
 #[poise::command(context_menu_command = "Disconnetti utente", user_cooldown = 2)]
 async fn disconnect_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     log::info!(
         "[GUILDID : {}] disconnect menu invoked by user {} on {}",
-        guild_id, ctx.author().id, user.id
+        guild_id,
+        ctx.author().id,
+        user.id
     );
-    if !bot_has_guild_permissions(ctx.serenity_context(), guild_id, serenity::Permissions::MOVE_MEMBERS).await {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.member_missing_permissions).ephemeral(true)).await?;
+    if !bot_has_guild_permissions(
+        ctx.serenity_context(),
+        guild_id,
+        serenity::Permissions::MOVE_MEMBERS,
+    )
+    .await
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.member_missing_permissions)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
-    let message = disconnect_member_from_voice(
-        ctx.cache(),
-        ctx.http(),
-        &ctx.data().lang,
-        guild_id,
-        user.id,
-    ).await;
-    ctx.send(poise::CreateReply::default().content(message).ephemeral(true)).await?;
+    if hierarchy_blocked(ctx, guild_id, user.id).await? {
+        return Ok(());
+    }
+    let message =
+        disconnect_member_from_voice(ctx.cache(), ctx.http(), &ctx.data().lang, guild_id, user.id)
+            .await;
+    ctx.send(
+        poise::CreateReply::default()
+            .content(message)
+            .ephemeral(true),
+    )
+    .await?;
     Ok(())
 }
 
@@ -4158,7 +5760,11 @@ fn spawn_audit_embed(
     tokio::spawn(async move {
         let message = serenity::CreateMessage::new().embed(embed);
         if let Err(e) = log_channel_id.send_message(&http, message).await {
-            log::warn!("audit log: failed to send log to channel {}: {}", log_channel_id, e);
+            log::warn!(
+                "audit log: failed to send log to channel {}: {}",
+                log_channel_id,
+                e
+            );
         }
     });
 }
@@ -4172,18 +5778,13 @@ fn member_display_name(
 ) -> Option<String> {
     if let Some(guild) = guild_id.and_then(|gid| ctx.cache.guild(gid)) {
         if let Some(member) = guild.members.get(&user_id) {
-            return Some(
+            return Some(member.nick.clone().unwrap_or_else(|| {
                 member
-                    .nick
+                    .user
+                    .global_name
                     .clone()
-                    .unwrap_or_else(|| {
-                        member
-                            .user
-                            .global_name
-                            .clone()
-                            .unwrap_or_else(|| member.user.name.clone())
-                    }),
-            );
+                    .unwrap_or_else(|| member.user.name.clone())
+            }));
         }
     }
     ctx.cache
@@ -4206,6 +5807,12 @@ fn component_action_details(
     if id.starts_with("play:") {
         return ("Riproduci di nuovo".to_string(), String::new());
     }
+    if let Some(page) = id.strip_prefix("access_page:") {
+        return (
+            "Lista accessi: cambio pagina".to_string(),
+            format!("Pagina {}", page),
+        );
+    }
     if let Some(sb) = id.strip_prefix("sb:") {
         let parts: Vec<&str> = sb.split(':').collect();
         let action = match parts.first().copied().unwrap_or("") {
@@ -4219,21 +5826,17 @@ fn component_action_details(
     }
     if let Some(target_id_str) = id.strip_prefix("move_user:") {
         let destination = match &component.data.kind {
-            serenity::ComponentInteractionDataKind::ChannelSelect { values } => values
-                .first()
-                .copied()
-                .and_then(|cid| {
+            serenity::ComponentInteractionDataKind::ChannelSelect { values } => {
+                values.first().copied().and_then(|cid| {
                     component
                         .guild_id
                         .and_then(|gid| ctx.cache.guild(gid))
                         .and_then(|guild| {
-                            guild
-                                .channels
-                                .get(&cid)
-                                .map(|ch| format!("#{}", ch.name))
+                            guild.channels.get(&cid).map(|ch| format!("#{}", ch.name))
                         })
                         .or_else(|| Some("canale selezionato".to_string()))
-                }),
+                })
+            }
             _ => None,
         };
         let target = target_id_str
@@ -4266,8 +5869,11 @@ fn log_component_usage(
         .as_ref()
         .and_then(|m| m.nick.clone())
         .unwrap_or_else(|| {
-            member_display_name(ctx, component.guild_id, user.id)
-                .unwrap_or_else(|| user.global_name.clone().unwrap_or_else(|| user.name.clone()))
+            member_display_name(ctx, component.guild_id, user.id).unwrap_or_else(|| {
+                user.global_name
+                    .clone()
+                    .unwrap_or_else(|| user.name.clone())
+            })
         });
     let channel_label = component
         .channel
@@ -4318,9 +5924,11 @@ fn is_guild_admin(
             }
             let member_roles: std::collections::HashSet<serenity::RoleId> =
                 member.roles.iter().copied().collect();
-            if guild.roles.values().any(|role| {
-                member_roles.contains(&role.id) && role.permissions.administrator()
-            }) {
+            if guild
+                .roles
+                .values()
+                .any(|role| member_roles.contains(&role.id) && role.permissions.administrator())
+            {
                 return true;
             }
         }
@@ -4341,12 +5949,7 @@ async fn component_user_allowed(
     let Some(guild_id) = component.guild_id else {
         return false;
     };
-    if is_guild_admin(
-        ctx,
-        guild_id,
-        component.user.id,
-        component.member.as_ref(),
-    ) {
+    if is_guild_admin(ctx, guild_id, component.user.id, component.member.as_ref()) {
         return true;
     }
     let role_ids: Vec<u64> = if let Some(member) = &component.member {
@@ -4424,9 +6027,10 @@ fn log_command_usage(ctx: Context<'_>) {
             };
             let arguments = format_resolved_options(&interaction.data.options());
             let target = match interaction.data.target() {
-                Some(serenity::ResolvedTarget::User(user, _)) => {
-                    user.global_name.clone().unwrap_or_else(|| user.name.clone())
-                }
+                Some(serenity::ResolvedTarget::User(user, _)) => user
+                    .global_name
+                    .clone()
+                    .unwrap_or_else(|| user.name.clone()),
                 Some(serenity::ResolvedTarget::Message(message)) => {
                     format!(
                         "Messaggio di {}",
@@ -4495,7 +6099,11 @@ fn application_channel_name(
     ctx: Context<'_>,
     interaction: &serenity::CommandInteraction,
 ) -> String {
-    if let Some(name) = interaction.channel.as_ref().and_then(|channel| channel.name.as_deref()) {
+    if let Some(name) = interaction
+        .channel
+        .as_ref()
+        .and_then(|channel| channel.name.as_deref())
+    {
         return format!("#{}", name);
     }
     channel_name_for(ctx)
@@ -4517,6 +6125,7 @@ async fn is_server_admin(ctx: Context<'_>, guild_id: serenity::GuildId) -> bool 
 /// Global poise command check: logs the invocation and enforces the per-guild
 /// allowlist managed through /allow and /deny.
 async fn command_check(ctx: Context<'_>) -> Result<bool, Error> {
+    metrics::global().record_command();
     log_command_usage(ctx);
 
     let Some(guild_id) = ctx.guild_id() else {
@@ -4545,34 +6154,73 @@ async fn command_check(ctx: Context<'_>) -> Result<bool, Error> {
     Ok(allowed)
 }
 
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn format_human_duration(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let minutes = (secs % 3_600) / 60;
+    if days > 0 {
+        format!("{}d {}h", days, hours)
+    } else if hours > 0 {
+        format!("{}h {}m", hours, minutes)
+    } else if minutes > 0 {
+        format!("{}m", minutes)
+    } else {
+        format!("{}s", secs % 60)
+    }
+}
+
 async fn manage_bot_access(
     ctx: Context<'_>,
     target: AccessTarget,
     grant: bool,
+    expires_at: Option<i64>,
 ) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     let lang = &ctx.data().lang;
     if !is_server_admin(ctx, guild_id).await {
-        ctx.send(poise::CreateReply::default().content(&lang.access_admin_only).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.access_admin_only)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
 
     let action = if grant { "allow" } else { "deny" };
     log::info!(
         "[GUILDID : {}] {} command invoked by user {} on {} (ID: {}, type: {})",
-        guild_id, action, ctx.author().id, target.describe(), target.id(), target.target_type()
+        guild_id,
+        action,
+        ctx.author().id,
+        target.describe(),
+        target.id(),
+        target.target_type()
     );
 
     let result = if grant {
-        database::allow_bot_target(
+        database::allow_bot_target_with_expiry(
             &ctx.data().db_pool,
             guild_id.get(),
             target.id(),
             target.target_type(),
             ctx.author().id.get(),
+            expires_at,
         )
         .await
     } else {
@@ -4581,32 +6229,70 @@ async fn manage_bot_access(
 
     let message = match result {
         Ok(true) => {
-            let template = if grant { &lang.access_allow_added } else { &lang.access_deny_removed };
-            template.replacen("{}", &target.describe(), 1)
+            let template = if grant {
+                &lang.access_allow_added
+            } else {
+                &lang.access_deny_removed
+            };
+            let mut msg = template.replacen("{}", &target.describe(), 1);
+            if let Some(expires_at) = expires_at {
+                let remaining = (expires_at - now_unix()).max(0) as u64;
+                msg.push_str(&lang.access_allow_expires_suffix.replacen(
+                    "{}",
+                    &format_human_duration(remaining),
+                    1,
+                ));
+            }
+            msg
         }
         Ok(false) => {
-            let template = if grant { &lang.access_allow_exists } else { &lang.access_deny_missing };
+            let template = if grant {
+                &lang.access_allow_exists
+            } else {
+                &lang.access_deny_missing
+            };
             template.replacen("{}", &target.describe(), 1)
         }
         Err(e) => {
             log::error!(
                 "{}: database error for guild {} target {}: {}",
-                action, guild_id, target.id(), e
+                action,
+                guild_id,
+                target.id(),
+                e
             );
             lang.access_error.replacen("{}", &e.to_string(), 1)
         }
     };
-    ctx.send(poise::CreateReply::default().content(message).ephemeral(true)).await?;
+    ctx.send(
+        poise::CreateReply::default()
+            .content(message)
+            .ephemeral(true),
+    )
+    .await?;
     Ok(())
 }
 
-/// Allow a user or role to use the bot on this server.
+/// Allow a user or role to use the bot on this server, optionally for a
+/// limited number of hours.
 #[poise::command(slash_command, user_cooldown = 2)]
 async fn allow(
     ctx: Context<'_>,
     #[description = "Utente o ruolo da autorizzare"] target: AccessTarget,
+    #[description = "Durata in ore (opzionale, vuoto = permanente)"] duration_hours: Option<u64>,
 ) -> Result<(), Error> {
-    manage_bot_access(ctx, target, true).await
+    if let Some(0) = duration_hours {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("La durata deve essere maggiore di zero ore.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let expires_at =
+        duration_hours.map(|hours| now_unix().saturating_add((hours as i64).saturating_mul(3600)));
+    manage_bot_access(ctx, target, true, expires_at).await
 }
 
 /// Revoke a user's or role's access to the bot on this server.
@@ -4615,68 +6301,197 @@ async fn deny(
     ctx: Context<'_>,
     #[description = "Utente o ruolo a cui revocare l'accesso"] target: AccessTarget,
 ) -> Result<(), Error> {
-    manage_bot_access(ctx, target, false).await
+    manage_bot_access(ctx, target, false, None).await
+}
+
+fn user_display_label(
+    serenity_ctx: &serenity::Context,
+    guild: Option<&serenity::Guild>,
+    user_id: u64,
+) -> String {
+    let uid = serenity::UserId::new(user_id);
+    if let Some(guild) = guild {
+        if let Some(member) = guild.members.get(&uid) {
+            let name = member.nick.clone().unwrap_or_else(|| {
+                member
+                    .user
+                    .global_name
+                    .clone()
+                    .unwrap_or_else(|| member.user.name.clone())
+            });
+            return format!("@{}", name);
+        }
+    }
+    if let Some(user) = serenity_ctx.cache.user(uid) {
+        return format!(
+            "@{}",
+            user.global_name
+                .clone()
+                .unwrap_or_else(|| user.name.clone())
+        );
+    }
+    "@utente".to_string()
+}
+
+const ACCESS_PAGE_SIZE: usize = 8;
+
+async fn build_access_list_page(
+    serenity_ctx: &serenity::Context,
+    data: &Data,
+    guild_id: serenity::GuildId,
+    requested_page: usize,
+) -> (serenity::CreateEmbed, Vec<serenity::CreateActionRow>, usize) {
+    let lang = &data.lang;
+    let grants = database::list_bot_access_detailed(&data.db_pool, guild_id.get())
+        .await
+        .unwrap_or_else(|e| {
+            log::error!("access-list: database error for guild {}: {}", guild_id, e);
+            Vec::new()
+        });
+    let total = grants.len();
+    let total_pages = if total == 0 {
+        1
+    } else {
+        total.div_ceil(ACCESS_PAGE_SIZE)
+    };
+    let page = requested_page.min(total_pages.saturating_sub(1));
+    let now = now_unix();
+    let guild_guard = serenity_ctx.cache.guild(guild_id);
+    let guild = guild_guard.as_deref();
+
+    let mut users = Vec::new();
+    let mut roles = Vec::new();
+    for grant in grants
+        .iter()
+        .skip(page * ACCESS_PAGE_SIZE)
+        .take(ACCESS_PAGE_SIZE)
+    {
+        let Ok(id) = grant.target_id.parse::<u64>() else {
+            continue;
+        };
+        let label = match grant.target_type.as_str() {
+            "user" => user_display_label(serenity_ctx, guild, id),
+            "role" | "everyone" => {
+                if id == guild_id.get() {
+                    "@everyone".to_string()
+                } else {
+                    let role_name = guild
+                        .and_then(|g| {
+                            g.roles
+                                .get(&serenity::RoleId::new(id))
+                                .map(|r| r.name.clone())
+                        })
+                        .unwrap_or_else(|| "ruolo".to_string());
+                    format!("@{}", role_name)
+                }
+            }
+            _ => continue,
+        };
+        let expiry = match grant.expires_at {
+            Some(ts) => {
+                let remaining = (ts - now).max(0) as u64;
+                lang.access_list_expires_in
+                    .replacen("{}", &format_human_duration(remaining), 1)
+            }
+            None => lang.access_list_never.clone(),
+        };
+        let added_by = grant
+            .added_by
+            .parse::<u64>()
+            .ok()
+            .map(|id| {
+                format!(
+                    " {}",
+                    lang.access_list_added_by.replacen(
+                        "{}",
+                        &user_display_label(serenity_ctx, guild, id),
+                        1
+                    )
+                )
+            })
+            .unwrap_or_default();
+        let line = format!("{} — {}{}", label, expiry, added_by);
+        if grant.target_type == "user" {
+            users.push(line);
+        } else {
+            roles.push(line);
+        }
+    }
+
+    let footer = lang
+        .access_list_footer
+        .replacen("{}", &(page + 1).to_string(), 1)
+        .replacen("{}", &total_pages.to_string(), 1);
+    let mut embed = serenity::CreateEmbed::new()
+        .title(&lang.access_list_title)
+        .colour(0x5865F2)
+        .footer(serenity::CreateEmbedFooter::new(footer));
+    if total == 0 {
+        embed = embed.description(&lang.access_list_empty);
+    }
+    if !users.is_empty() {
+        embed = embed.field(
+            &lang.access_list_users,
+            clip_label(&users.join("\n"), 1024),
+            false,
+        );
+    }
+    if !roles.is_empty() {
+        embed = embed.field(
+            &lang.access_list_roles,
+            clip_label(&roles.join("\n"), 1024),
+            false,
+        );
+    }
+
+    let mut components = Vec::new();
+    if total_pages > 1 {
+        let prev = serenity::CreateButton::new(format!("access_page:{}", page.saturating_sub(1)))
+            .label(&lang.access_list_prev)
+            .style(serenity::ButtonStyle::Secondary)
+            .disabled(page == 0);
+        let next =
+            serenity::CreateButton::new(format!("access_page:{}", (page + 1).min(total_pages - 1)))
+                .label(&lang.access_list_next)
+                .style(serenity::ButtonStyle::Secondary)
+                .disabled(page + 1 >= total_pages);
+        components.push(serenity::CreateActionRow::Buttons(vec![prev, next]));
+    }
+    (embed, components, page)
 }
 
 /// List users and roles currently allowed to use the bot on this server.
 #[poise::command(slash_command, rename = "access-list", user_cooldown = 2)]
 async fn access_list(ctx: Context<'_>) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     let lang = &ctx.data().lang;
     if !is_server_admin(ctx, guild_id).await {
-        ctx.send(poise::CreateReply::default().content(&lang.access_admin_only).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.access_admin_only)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
-    let grants = database::list_bot_access(&ctx.data().db_pool, guild_id.get()).await?;
-    if grants.is_empty() {
-        ctx.send(poise::CreateReply::default().content("Nessun utente o ruolo autorizzato. Usa /allow per aggiungerne.").ephemeral(true)).await?;
-        return Ok(());
-    }
-    let mut users = Vec::new();
-    let mut roles = Vec::new();
-    for (target_type, target_id) in grants {
-        let Ok(id) = target_id.parse::<u64>() else { continue };
-        let label = match target_type.as_str() {
-            "user" => {
-                let uid = serenity::UserId::new(id);
-                ctx.cache()
-                    .guild(guild_id)
-                    .and_then(|g| {
-                        g.members.get(&uid).map(|m| {
-                            m.nick.clone().unwrap_or_else(|| {
-                                m.user.global_name.clone().unwrap_or_else(|| m.user.name.clone())
-                            })
-                        })
-                    })
-                    .or_else(|| ctx.cache().user(uid).map(|u| u.global_name.clone().unwrap_or(u.name.clone())))
-                    .unwrap_or_else(|| "utente".to_string())
-            }
-            "role" => ctx
-                .cache()
-                .guild(guild_id)
-                .and_then(|g| g.roles.get(&serenity::RoleId::new(id)).map(|r| r.name.clone()))
-                .unwrap_or_else(|| "ruolo".to_string()),
-            _ => continue,
-        };
-        if target_type == "role" {
-            roles.push(format!("@{}", label));
-        } else {
-            users.push(format!("@{}", label));
-        }
-    }
-    let mut embed = serenity::CreateEmbed::new()
-        .title("🔐 Accessi al bot")
-        .colour(0x5865F2);
-    if !users.is_empty() {
-        embed = embed.field("👤 Utenti autorizzati", users.join("\n"), false);
-    }
-    if !roles.is_empty() {
-        embed = embed.field("🎭 Ruoli autorizzati", roles.join("\n"), false);
-    }
-    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true)).await?;
+    let _ = database::purge_expired_access(&ctx.data().db_pool).await;
+    let (embed, components, _) =
+        build_access_list_page(ctx.serenity_context(), ctx.data(), guild_id, 0).await;
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .components(components)
+            .ephemeral(true),
+    )
+    .await?;
     Ok(())
 }
 
@@ -4712,7 +6527,11 @@ fn track_label(track: &songbird::tracks::TrackHandle) -> String {
             if meta.artist.is_empty() {
                 clip_label(&meta.title, 120)
             } else {
-                format!("{} — {}", clip_label(&meta.title, 100), clip_label(&meta.artist, 40))
+                format!(
+                    "{} — {}",
+                    clip_label(&meta.title, 100),
+                    clip_label(&meta.artist, 40)
+                )
             }
         }
         _ => "Audio".to_string(),
@@ -4723,13 +6542,24 @@ fn track_label(track: &songbird::tracks::TrackHandle) -> String {
 #[poise::command(slash_command, user_cooldown = 3)]
 async fn queue(ctx: Context<'_>) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
-    let manager = songbird::get(ctx.serenity_context()).await
+    let manager = songbird::get(ctx.serenity_context())
+        .await
         .ok_or("Songbird not registered")?;
     let Some(handler_lock) = manager.get(guild_id) else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.not_connected).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.not_connected)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     let tracks = {
@@ -4737,7 +6567,12 @@ async fn queue(ctx: Context<'_>) -> Result<(), Error> {
         handler.queue().current_queue()
     };
     if tracks.is_empty() {
-        ctx.send(poise::CreateReply::default().content("🎶 La coda è vuota.").ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content("🎶 La coda è vuota.")
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
     let mut desc = String::new();
@@ -4756,26 +6591,44 @@ async fn queue(ctx: Context<'_>) -> Result<(), Error> {
         .title(format!("🎶 Coda ({} tracce)", tracks.len()))
         .description(desc)
         .color(0x5865F2);
-    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true)).await?;
+    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+        .await?;
     Ok(())
 }
 
 /// Skip the current track.
 #[poise::command(slash_command, user_cooldown = 3)]
 async fn skip(ctx: Context<'_>) -> Result<(), Error> {
-    log::info!("[GUILDID : {}] skip command invoked by user {}", ctx.guild_id().map(|g| g.get()).unwrap_or(0), ctx.author().id);
+    log::info!(
+        "[GUILDID : {}] skip command invoked by user {}",
+        ctx.guild_id().map(|g| g.get()).unwrap_or(0),
+        ctx.author().id
+    );
     check_speak_permission(ctx).await?;
-    let guild_id = ctx.guild_id().ok_or(ctx.data().lang.guild_not_found.as_str())?;
-    let manager = songbird::get(ctx.serenity_context()).await
+    let guild_id = ctx
+        .guild_id()
+        .ok_or(ctx.data().lang.guild_not_found.as_str())?;
+    let manager = songbird::get(ctx.serenity_context())
+        .await
         .ok_or("Songbird not registered")?;
     let Some(handler_lock) = manager.get(guild_id) else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.not_connected).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.not_connected)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     let handler = handler_lock.lock().await;
     let Some(current) = handler.queue().current() else {
         drop(handler);
-        ctx.send(poise::CreateReply::default().content("Nessun brano in riproduzione.").ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Nessun brano in riproduzione.")
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     let label = track_label(&current);
@@ -4785,7 +6638,8 @@ async fn skip(ctx: Context<'_>) -> Result<(), Error> {
         Ok(()) => format!("⏭️ Saltato: **{}**", label),
         Err(e) => format!("Impossibile saltare il brano: {}", e),
     };
-    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await?;
+    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+        .await?;
     Ok(())
 }
 
@@ -4793,17 +6647,30 @@ async fn skip(ctx: Context<'_>) -> Result<(), Error> {
 #[poise::command(slash_command, user_cooldown = 3)]
 async fn pause(ctx: Context<'_>) -> Result<(), Error> {
     check_speak_permission(ctx).await?;
-    let guild_id = ctx.guild_id().ok_or(ctx.data().lang.guild_not_found.as_str())?;
-    let manager = songbird::get(ctx.serenity_context()).await
+    let guild_id = ctx
+        .guild_id()
+        .ok_or(ctx.data().lang.guild_not_found.as_str())?;
+    let manager = songbird::get(ctx.serenity_context())
+        .await
         .ok_or("Songbird not registered")?;
     let Some(handler_lock) = manager.get(guild_id) else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.not_connected).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.not_connected)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     let handler = handler_lock.lock().await;
     if handler.queue().current().is_none() {
         drop(handler);
-        ctx.send(poise::CreateReply::default().content("Nessun brano in riproduzione.").ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Nessun brano in riproduzione.")
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
     let result = handler.queue().pause();
@@ -4812,7 +6679,8 @@ async fn pause(ctx: Context<'_>) -> Result<(), Error> {
         Ok(()) => "⏸️ Riproduzione in pausa.".to_string(),
         Err(e) => format!("Impossibile mettere in pausa: {}", e),
     };
-    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await?;
+    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+        .await?;
     Ok(())
 }
 
@@ -4820,17 +6688,30 @@ async fn pause(ctx: Context<'_>) -> Result<(), Error> {
 #[poise::command(slash_command, user_cooldown = 3)]
 async fn resume(ctx: Context<'_>) -> Result<(), Error> {
     check_speak_permission(ctx).await?;
-    let guild_id = ctx.guild_id().ok_or(ctx.data().lang.guild_not_found.as_str())?;
-    let manager = songbird::get(ctx.serenity_context()).await
+    let guild_id = ctx
+        .guild_id()
+        .ok_or(ctx.data().lang.guild_not_found.as_str())?;
+    let manager = songbird::get(ctx.serenity_context())
+        .await
         .ok_or("Songbird not registered")?;
     let Some(handler_lock) = manager.get(guild_id) else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.not_connected).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.not_connected)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     let handler = handler_lock.lock().await;
     if handler.queue().current().is_none() {
         drop(handler);
-        ctx.send(poise::CreateReply::default().content("Nessun brano in riproduzione.").ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Nessun brano in riproduzione.")
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
     let result = handler.queue().resume();
@@ -4839,7 +6720,8 @@ async fn resume(ctx: Context<'_>) -> Result<(), Error> {
         Ok(()) => "▶️ Riproduzione ripresa.".to_string(),
         Err(e) => format!("Impossibile riprendere la riproduzione: {}", e),
     };
-    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await?;
+    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+        .await?;
     Ok(())
 }
 
@@ -4847,13 +6729,24 @@ async fn resume(ctx: Context<'_>) -> Result<(), Error> {
 #[poise::command(slash_command, rename = "nowplaying", user_cooldown = 3)]
 async fn nowplaying(ctx: Context<'_>) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
-    let manager = songbird::get(ctx.serenity_context()).await
+    let manager = songbird::get(ctx.serenity_context())
+        .await
         .ok_or("Songbird not registered")?;
     let Some(handler_lock) = manager.get(guild_id) else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.not_connected).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.not_connected)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     let current = {
@@ -4861,7 +6754,12 @@ async fn nowplaying(ctx: Context<'_>) -> Result<(), Error> {
         handler.queue().current()
     };
     let Some(track) = current else {
-        ctx.send(poise::CreateReply::default().content("Nessun brano in riproduzione.").ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Nessun brano in riproduzione.")
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     let meta = track_meta(&track).unwrap_or_default();
@@ -4876,7 +6774,10 @@ async fn nowplaying(ctx: Context<'_>) -> Result<(), Error> {
         clip_label(&meta.artist, 100)
     };
     let info = track.get_info().await.ok();
-    let position = info.as_ref().map(|i| format_duration(i.position)).unwrap_or_else(|| "00:00".to_string());
+    let position = info
+        .as_ref()
+        .map(|i| format_duration(i.position))
+        .unwrap_or_else(|| "00:00".to_string());
     let state = match info.as_ref().map(|i| &i.playing) {
         Some(songbird::tracks::PlayMode::Play) => "▶️ In riproduzione",
         Some(songbird::tracks::PlayMode::Pause) => "⏸️ In pausa",
@@ -4891,7 +6792,210 @@ async fn nowplaying(ctx: Context<'_>) -> Result<(), Error> {
         .field("⏱️ Posizione", position, true)
         .field("Stato", state, true)
         .field("🔊 Volume", format!("{}%", volume), true);
-    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true)).await?;
+    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+        .await?;
+    Ok(())
+}
+
+/// Remove a track from the queue by 1-based position (1 = currently playing).
+#[poise::command(slash_command, rename = "queue-remove", user_cooldown = 3)]
+async fn queue_remove(
+    ctx: Context<'_>,
+    #[description = "Posizione nella coda (1 = in riproduzione)"] position: u64,
+) -> Result<(), Error> {
+    check_speak_permission(ctx).await?;
+    let guild_id = ctx
+        .guild_id()
+        .ok_or(ctx.data().lang.guild_not_found.as_str())?;
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .ok_or("Songbird not registered")?;
+    let Some(handler_lock) = manager.get(guild_id) else {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.not_connected)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    let handler = handler_lock.lock().await;
+    let queue = handler.queue();
+    let len = queue.len();
+    if len == 0 {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("🎶 La coda è vuota.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if position == 0 || position as usize > len {
+        let msg = format!("Posizione non valida: la coda ha {} tracce.", len);
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
+    let msg = if position == 1 {
+        let label = queue
+            .current()
+            .map(|track| track_label(&track))
+            .unwrap_or_else(|| "Audio".to_string());
+        match queue.skip() {
+            Ok(()) => format!("⏭️ Rimosso il brano corrente: **{}**", label),
+            Err(e) => format!("Impossibile rimuovere il brano corrente: {}", e),
+        }
+    } else if let Some(removed) = queue.dequeue(position as usize - 1) {
+        let label = track_label(&removed);
+        let _ = removed.stop();
+        format!("🗑️ Rimosso dalla coda: **{}**", label)
+    } else {
+        "Posizione non valida.".to_string()
+    };
+    drop(handler);
+    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+        .await?;
+    Ok(())
+}
+
+/// Clear the queue and stop the current track.
+#[poise::command(slash_command, rename = "queue-clear", user_cooldown = 3)]
+async fn queue_clear(ctx: Context<'_>) -> Result<(), Error> {
+    check_speak_permission(ctx).await?;
+    let guild_id = ctx
+        .guild_id()
+        .ok_or(ctx.data().lang.guild_not_found.as_str())?;
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .ok_or("Songbird not registered")?;
+    let Some(handler_lock) = manager.get(guild_id) else {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.not_connected)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    let handler = handler_lock.lock().await;
+    let count = handler.queue().len();
+    if count == 0 {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("🎶 La coda è già vuota.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    handler.queue().stop();
+    drop(handler);
+    let msg = format!("🧹 Coda svuotata ({} tracce rimosse).", count);
+    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+        .await?;
+    Ok(())
+}
+
+/// Shuffle the tracks after the currently playing one.
+#[poise::command(slash_command, rename = "queue-shuffle", user_cooldown = 3)]
+async fn queue_shuffle(ctx: Context<'_>) -> Result<(), Error> {
+    check_speak_permission(ctx).await?;
+    let guild_id = ctx
+        .guild_id()
+        .ok_or(ctx.data().lang.guild_not_found.as_str())?;
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .ok_or("Songbird not registered")?;
+    let Some(handler_lock) = manager.get(guild_id) else {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.not_connected)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    let handler = handler_lock.lock().await;
+    let len = handler.queue().len();
+    if len <= 2 {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Servono almeno 3 tracce in coda per mescolare.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let mut rest = Vec::new();
+    handler.queue().modify_queue(|vq| {
+        rest = vq.drain(1..).collect();
+    });
+    rest.shuffle(&mut rand::thread_rng());
+    let shuffled = rest.len();
+    handler.queue().modify_queue(|vq| {
+        vq.extend(rest);
+    });
+    drop(handler);
+    let msg = format!("🔀 Mescolate {} tracce in coda.", shuffled);
+    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+        .await?;
+    Ok(())
+}
+
+/// Set the loop mode for this server: off, track or queue.
+#[poise::command(slash_command, rename = "loop", user_cooldown = 3)]
+async fn loop_mode(
+    ctx: Context<'_>,
+    #[description = "Modalità: off, track, queue"] mode: String,
+) -> Result<(), Error> {
+    check_speak_permission(ctx).await?;
+    let guild_id = ctx
+        .guild_id()
+        .ok_or(ctx.data().lang.guild_not_found.as_str())?;
+    let Some(mode) = LoopMode::parse(&mode) else {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Modalità non valida. Usa: off, track, queue.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    set_guild_loop_mode(guild_id, mode);
+    if let Some(manager) = songbird::get(ctx.serenity_context()).await {
+        if let Some(handler_lock) = manager.get(guild_id) {
+            let handler = handler_lock.lock().await;
+            for track in handler.queue().current_queue() {
+                match mode {
+                    LoopMode::Track => {
+                        let _ = track.enable_loop();
+                    }
+                    LoopMode::Off | LoopMode::Queue => {
+                        let _ = track.disable_loop();
+                    }
+                }
+            }
+        }
+    }
+    let label = match mode {
+        LoopMode::Off => "off",
+        LoopMode::Track => "track",
+        LoopMode::Queue => "queue",
+    };
+    let msg = match mode {
+        LoopMode::Off => "➡️ Loop disattivato.".to_string(),
+        LoopMode::Track => "🔂 Loop attivo: ripeto il brano corrente.".to_string(),
+        LoopMode::Queue => "🔁 Loop attivo: ripeto l'intera coda.".to_string(),
+    };
+    log::info!(
+        "[GUILDID : {}] loop set to {} by user {}",
+        guild_id,
+        label,
+        ctx.author().id
+    );
+    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+        .await?;
     Ok(())
 }
 
@@ -5008,7 +7112,8 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "resolved to a non-public address",
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             let iter: Box<dyn Iterator<Item = std::net::SocketAddr> + Send> =
                 Box::new(public.into_iter());
@@ -5111,6 +7216,19 @@ async fn play_url(
     ctx: Context<'_>,
     #[description = "URL diretto di un file audio (mp3, ogg, wav, flac)"] url: String,
 ) -> Result<(), Error> {
+    play_url_impl(ctx, url, false).await
+}
+
+/// Insert a direct audio file URL right after the currently playing track.
+#[poise::command(slash_command, rename = "playnext", user_cooldown = 5)]
+async fn play_next(
+    ctx: Context<'_>,
+    #[description = "URL diretto di un file audio (mp3, ogg, wav, flac)"] url: String,
+) -> Result<(), Error> {
+    play_url_impl(ctx, url, true).await
+}
+
+async fn play_url_impl(ctx: Context<'_>, url: String, play_next: bool) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
         reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
         return Ok(());
@@ -5129,10 +7247,12 @@ async fn play_url(
         reply_error(ctx, e.to_string()).await;
         return Ok(());
     }
-    let Some(voice_channel) = ctx
-        .guild()
-        .and_then(|guild| guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id))
-    else {
+    let Some(voice_channel) = ctx.guild().and_then(|guild| {
+        guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|vs| vs.channel_id)
+    }) else {
         reply_error(ctx, language.must_be_in_voice.clone()).await;
         return Ok(());
     };
@@ -5148,32 +7268,38 @@ async fn play_url(
         }
     };
     let reply = ctx
-        .send(poise::CreateReply::default().content("⏳ Scarico l'audio...").ephemeral(true))
+        .send(
+            poise::CreateReply::default()
+                .content("⏳ Scarico l'audio...")
+                .ephemeral(true),
+        )
         .await?;
     let max_size_mb: u64 = env::var("MAX_AUDIO_FILE_SIZE_MB")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(25);
     let start = std::time::Instant::now();
-    let (bytes, ext) = match download_audio_url(
-        &parsed,
-        (max_size_mb as usize).saturating_mul(1024 * 1024),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(reason) => {
-            let msg = match reason {
-                "invalid_url" => "URL non valido o non consentito (sono ammessi solo link http/https pubblici).".to_string(),
+    let (bytes, ext) =
+        match download_audio_url(&parsed, (max_size_mb as usize).saturating_mul(1024 * 1024)).await
+        {
+            Ok(result) => result,
+            Err(reason) => {
+                let msg = match reason {
+                "invalid_url" => {
+                    "URL non valido o non consentito (sono ammessi solo link http/https pubblici)."
+                        .to_string()
+                }
                 "invalid_extension" => language.invalid_extension.clone(),
-                "too_large" => language.file_too_large.replacen("{}", &max_size_mb.to_string(), 1),
+                "too_large" => language
+                    .file_too_large
+                    .replacen("{}", &max_size_mb.to_string(), 1),
                 "invalid_audio" => language.unsupported_file.clone(),
                 _ => language.audio_download_failed.clone(),
             };
-            reply_edit(ctx, &reply, msg).await;
-            return Ok(());
-        }
-    };
+                reply_edit(ctx, &reply, msg).await;
+                return Ok(());
+            }
+        };
     log::info!(
         "[GUILDID : {}] play - downloaded {} bytes in {:?}",
         guild_id,
@@ -5182,7 +7308,11 @@ async fn play_url(
     );
 
     if let Err(e) = connect_bot_by_voice_client(ctx, voice_channel, ctx.author().id).await {
-        log::error!("[GUILDID : {}] play - voice connect failed: {:?}", guild_id, e);
+        log::error!(
+            "[GUILDID : {}] play - voice connect failed: {:?}",
+            guild_id,
+            e
+        );
         let msg = match e {
             VoiceConnectError::BotBusy(m) => m,
             VoiceConnectError::Failed(_) => language.bot_not_ready.clone(),
@@ -5211,15 +7341,16 @@ async fn play_url(
 
     let temp_dir = env::var("TMP_DIR").unwrap_or_else(|_| "/tmp/discord-llm-bot".to_string());
     if let Err(e) = tokio::fs::create_dir_all(&temp_dir).await {
-        log::error!("[GUILDID : {}] play - failed to create temp dir {}: {}", guild_id, temp_dir, e);
+        log::error!(
+            "[GUILDID : {}] play - failed to create temp dir {}: {}",
+            guild_id,
+            temp_dir,
+            e
+        );
         reply_edit(ctx, &reply, language.audio_download_failed.clone()).await;
         return Ok(());
     }
-    let raw_name = parsed
-        .path()
-        .rsplit('/')
-        .next()
-        .unwrap_or("audio");
+    let raw_name = parsed.path().rsplit('/').next().unwrap_or("audio");
     let stem: String = std::path::Path::new(raw_name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -5228,11 +7359,20 @@ async fn play_url(
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         .take(60)
         .collect();
-    let stem = if stem.is_empty() { "audio".to_string() } else { stem };
+    let stem = if stem.is_empty() {
+        "audio".to_string()
+    } else {
+        stem
+    };
     let safe_name = format!("{}.{}", stem, ext);
     let file_path = format!("{}/{}_{}", temp_dir, uuid::Uuid::new_v4(), safe_name);
     if let Err(e) = tokio::fs::write(&file_path, &bytes).await {
-        log::error!("[GUILDID : {}] play - failed to write temp file {}: {}", guild_id, file_path, e);
+        log::error!(
+            "[GUILDID : {}] play - failed to write temp file {}: {}",
+            guild_id,
+            file_path,
+            e
+        );
         reply_edit(ctx, &reply, language.audio_download_failed.clone()).await;
         return Ok(());
     }
@@ -5250,10 +7390,28 @@ async fn play_url(
         .await
     };
     attach_temp_cleanup(&track, &file_path);
-    register_track_meta(&track, safe_name.clone(), "URL");
+    register_track_meta_with_path(&track, safe_name.clone(), "URL", &file_path, guild_id);
     schedule_temp_fallback_cleanup(&file_path, 6 * 60 * 60);
+    if play_next {
+        let uuid = track.uuid();
+        let handler = handler_lock.lock().await;
+        handler.queue().modify_queue(|vq| {
+            if let Some(pos) = vq.iter().position(|item| item.uuid() == uuid) {
+                if pos > 1 {
+                    if let Some(item) = vq.remove(pos) {
+                        let insert_at = 1.min(vq.len());
+                        vq.insert(insert_at, item);
+                    }
+                }
+            }
+        });
+    }
     let components = playback_components(&file_path);
-    let content = format!("🎵 In riproduzione: **{}**", safe_name);
+    let content = if play_next {
+        format!("🎵 Aggiunto in coda: **{}**", safe_name)
+    } else {
+        format!("🎵 In riproduzione: **{}**", safe_name)
+    };
     match reply
         .edit(
             ctx,
@@ -5267,8 +7425,12 @@ async fn play_url(
         Ok(_) => {}
         Err(e) => {
             let e_str = e.to_string();
-            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged") {
-                log::debug!("play: reply.edit failed (interaction expired, audio already queued): {}", e_str);
+            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged")
+            {
+                log::debug!(
+                    "play: reply.edit failed (interaction expired, audio already queued): {}",
+                    e_str
+                );
             } else {
                 log::warn!("play: reply.edit failed: {}", e_str);
             }
@@ -5284,7 +7446,12 @@ async fn userinfo(
     #[description = "Utente da mostrare (default: te stesso)"] user: Option<serenity::UserId>,
 ) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     let target_id = user.unwrap_or(ctx.author().id);
@@ -5296,22 +7463,38 @@ async fn userinfo(
             .and_then(|g| g.members.get(&target_id).cloned()),
     };
     let Some(member) = member else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.member_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.member_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
-    let display_name = member
-        .nick
-        .clone()
-        .unwrap_or_else(|| member.user.global_name.clone().unwrap_or_else(|| member.user.name.clone()));
+    let display_name = member.nick.clone().unwrap_or_else(|| {
+        member
+            .user
+            .global_name
+            .clone()
+            .unwrap_or_else(|| member.user.name.clone())
+    });
     let created = member.user.created_at();
     let mut embed = serenity::CreateEmbed::new()
         .title(format!("👤 {}", display_name))
         .color(0x5865F2)
         .field("🔖 Username", format!("@{}", member.user.name), true)
         .field("🤖 Bot", if member.user.bot { "sì" } else { "no" }, true)
-        .field("📅 Account creato", format!("<t:{}:f>", created.unix_timestamp()), false);
+        .field(
+            "📅 Account creato",
+            format!("<t:{}:f>", created.unix_timestamp()),
+            false,
+        );
     if let Some(joined) = member.joined_at {
-        embed = embed.field("📥 Ingresso nel server", format!("<t:{}:f>", joined.unix_timestamp()), false);
+        embed = embed.field(
+            "📥 Ingresso nel server",
+            format!("<t:{}:f>", joined.unix_timestamp()),
+            false,
+        );
     }
     if let Some(guild) = ctx.cache().guild(guild_id) {
         let mut role_names: Vec<String> = member
@@ -5334,7 +7517,8 @@ async fn userinfo(
             }
         }
     }
-    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true)).await?;
+    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+        .await?;
     Ok(())
 }
 
@@ -5342,11 +7526,21 @@ async fn userinfo(
 #[poise::command(slash_command, user_cooldown = 3)]
 async fn serverinfo(ctx: Context<'_>) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     if ctx.cache().guild(guild_id).is_none() {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
     let created = guild_id.created_at();
@@ -5378,13 +7572,30 @@ async fn serverinfo(ctx: Context<'_>) -> Result<(), Error> {
             .color(0x5865F2)
             .field("👑 Proprietario", owner_name, true)
             .field("👥 Membri", guild.member_count.to_string(), true)
-            .field("🎭 Ruoli", guild.roles.len().saturating_sub(1).to_string(), true)
+            .field(
+                "🎭 Ruoli",
+                guild.roles.len().saturating_sub(1).to_string(),
+                true,
+            )
             .field("💬 Canali testuali", text_channels.to_string(), true)
             .field("🔊 Canali vocali", voice_channels.to_string(), true)
-            .field("🚀 Boost", format!("Livello {} ({} boost)", u8::from(guild.premium_tier), guild.premium_subscription_count.unwrap_or(0)), true)
-            .field("📅 Creazione", format!("<t:{}:f>", created.unix_timestamp()), false)
+            .field(
+                "🚀 Boost",
+                format!(
+                    "Livello {} ({} boost)",
+                    u8::from(guild.premium_tier),
+                    guild.premium_subscription_count.unwrap_or(0)
+                ),
+                true,
+            )
+            .field(
+                "📅 Creazione",
+                format!("<t:{}:f>", created.unix_timestamp()),
+                false,
+            )
     };
-    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true)).await?;
+    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+        .await?;
     Ok(())
 }
 
@@ -5392,23 +7603,37 @@ async fn serverinfo(ctx: Context<'_>) -> Result<(), Error> {
 #[poise::command(slash_command, rename = "reset-chat", user_cooldown = 5)]
 async fn reset_chat(ctx: Context<'_>) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     if !is_server_admin(ctx, guild_id).await {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.access_admin_only).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.access_admin_only)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
-    let removed = {
-        let mut conversations = ctx.data().conversations.lock().unwrap();
-        conversations
-            .remove(&guild_id.get())
-            .map(|messages| messages.len())
-            .unwrap_or(0)
-    };
+    let removed = database::clear_conversation_history(&ctx.data().db_pool, guild_id.get())
+        .await
+        .unwrap_or_else(|e| {
+            log::error!("reset-chat: failed to clear history: {}", e);
+            0
+        });
     ctx.send(
         poise::CreateReply::default()
-            .content(format!("🧹 Memoria della conversazione cancellata ({} messaggi rimossi).", removed))
+            .content(
+                ctx.data()
+                    .lang
+                    .reset_chat_done
+                    .replacen("{}", &removed.to_string(), 1),
+            )
             .ephemeral(true),
     )
     .await?;
@@ -5422,11 +7647,21 @@ async fn settings(
     #[description = "Nuovo volume 0-100 (opzionale)"] volume: Option<i64>,
 ) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.guild_not_found)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     };
     if !is_server_admin(ctx, guild_id).await {
-        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.access_admin_only).ephemeral(true)).await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.access_admin_only)
+                .ephemeral(true),
+        )
+        .await?;
         return Ok(());
     }
     if let Some(level) = volume {
@@ -5468,10 +7703,15 @@ async fn settings(
     let embed = serenity::CreateEmbed::new()
         .title(&ctx.data().lang.settings_title)
         .color(0x5865F2)
-        .field(&ctx.data().lang.settings_volume, format!("{}%", current_volume), true)
+        .field(
+            &ctx.data().lang.settings_volume,
+            format!("{}%", current_volume),
+            true,
+        )
         .field(&ctx.data().lang.settings_temp_voice, temp_voice, true)
         .field(&ctx.data().lang.settings_eavesdrop, eavesdrop, true);
-    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true)).await?;
+    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+        .await?;
     Ok(())
 }
 
@@ -5493,7 +7733,13 @@ async fn avatar(
     // Create reply early so all subsequent messages edit the deferred response
     // instead of creating followup messages (cleaner UX, avoids "already
     // acknowledged" errors if the on_error handler also tries to send).
-    let reply = ctx.send(poise::CreateReply::default().content(&ctx.data().lang.processing).ephemeral(true)).await?;
+    let reply = ctx
+        .send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.processing)
+                .ephemeral(true),
+        )
+        .await?;
 
     // Verify admin permissions and guild restrictions first (like Python's flow)
     if guild_id.to_string() != env_guild_id || ctx.author().id.to_string() != admin_id {
@@ -5502,8 +7748,12 @@ async fn avatar(
         return Ok(());
     }
 
-    log::info!("[GUILDID : {}] avatar command invoked by user {} with image: {}",
-        guild_id, ctx.author().id, image.filename);
+    log::info!(
+        "[GUILDID : {}] avatar command invoked by user {} with image: {}",
+        guild_id,
+        ctx.author().id,
+        image.filename
+    );
 
     // Verify the user is a guild administrator (same check as /restart)
     if let Err(msg) = require_guild_admin(ctx).await {
@@ -5512,7 +7762,11 @@ async fn avatar(
     }
 
     // Check content type (like Python's check_image_with_pil)
-    if !image.content_type.as_deref().is_some_and(|ct| ct.starts_with("image/")) {
+    if !image
+        .content_type
+        .as_deref()
+        .is_some_and(|ct| ct.starts_with("image/"))
+    {
         reply_edit(ctx, &reply, ctx.data().lang.unsupported_file.clone()).await;
         return Ok(());
     }
@@ -5522,20 +7776,31 @@ async fn avatar(
         Ok(resp) => match resp.bytes().await {
             Ok(b) => b.to_vec(),
             Err(e) => {
-                log::error!("[GUILDID : {}] avatar - failed to read image bytes: {}", guild_id, e);
+                log::error!(
+                    "[GUILDID : {}] avatar - failed to read image bytes: {}",
+                    guild_id,
+                    e
+                );
                 reply_edit(ctx, &reply, ctx.data().lang.discord_api_error.clone()).await;
                 return Ok(());
             }
         },
         Err(e) => {
-            log::error!("[GUILDID : {}] avatar - failed to download image: {}", guild_id, e);
+            log::error!(
+                "[GUILDID : {}] avatar - failed to download image: {}",
+                guild_id,
+                e
+            );
             reply_edit(ctx, &reply, ctx.data().lang.discord_api_error.clone()).await;
             return Ok(());
         }
     };
 
     if bytes.is_empty() {
-        log::warn!("[GUILDID : {}] avatar - downloaded image is empty", guild_id);
+        log::warn!(
+            "[GUILDID : {}] avatar - downloaded image is empty",
+            guild_id
+        );
         reply_edit(ctx, &reply, ctx.data().lang.unsupported_file.clone()).await;
         return Ok(());
     }
@@ -5543,10 +7808,18 @@ async fn avatar(
     // Validate image using the image crate (like Python's check_image_with_pil)
     match validate_image_bytes(&bytes) {
         Ok((w, h)) => {
-            log::info!("[GUILDID : {}] avatar - image validated: {}x{} pixels", guild_id, w, h);
+            log::info!(
+                "[GUILDID : {}] avatar - image validated: {}x{} pixels",
+                guild_id,
+                w,
+                h
+            );
         }
         Err("too_small") => {
-            log::warn!("[GUILDID : {}] avatar - image too small (minimum 128x128)", guild_id);
+            log::warn!(
+                "[GUILDID : {}] avatar - image too small (minimum 128x128)",
+                guild_id
+            );
             reply_edit(ctx, &reply, ctx.data().lang.image_too_small.clone()).await;
             return Ok(());
         }
@@ -5561,7 +7834,13 @@ async fn avatar(
     let avatar = serenity::builder::CreateAttachment::bytes(bytes, image.filename.clone());
     let mut current_user = ctx.cache().current_user().clone();
 
-    match current_user.edit(ctx.http(), serenity::builder::EditProfile::new().avatar(&avatar)).await {
+    match current_user
+        .edit(
+            ctx.http(),
+            serenity::builder::EditProfile::new().avatar(&avatar),
+        )
+        .await
+    {
         Ok(_) => {
             log::info!("Bot avatar updated successfully");
             reply_edit(ctx, &reply, ctx.data().lang.avatar_changed.clone()).await;
@@ -5581,7 +7860,8 @@ async fn main() {
     // Record boot time so /stats can report real uptime.
     let _ = BOOT_TIME.get_or_init(std::time::Instant::now);
     dotenv::dotenv().ok();
-    let mut builder = env_logger::Builder::from_env(env_logger::Env::default().filter_or("LOG_LEVEL", "info"));
+    let mut builder =
+        env_logger::Builder::from_env(env_logger::Env::default().filter_or("LOG_LEVEL", "info"));
     // Keep the bot's own logs at the configured level, but silence the very
     // verbose per-request/connection logging from third-party libraries so the
     // output stays readable (serenity logs every HTTP request at INFO).
@@ -5610,19 +7890,24 @@ async fn main() {
         .ok()
         .and_then(|id| id.parse().ok())
         .unwrap_or(0);
-    
+
     eprintln!("Admin ID: {}, Guild ID: {}", admin_id, guild_id);
 
     // Initialize database pool
-    let db_url = env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:config/discord-bot.sqlite3".to_string());
-    
+    let db_url = env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "sqlite:config/discord-bot.sqlite3".to_string());
+
     // Create config directory if it doesn't exist
-    tokio::fs::create_dir_all("config").await.expect("Failed to create config directory");
+    tokio::fs::create_dir_all("config")
+        .await
+        .expect("Failed to create config directory");
 
     // Also create the database file if it doesn't exist
     let db_path = db_url.strip_prefix("sqlite:").unwrap_or(&db_url);
     if !tokio::fs::try_exists(db_path).await.unwrap_or(false) {
-        tokio::fs::File::create(db_path).await.expect("Failed to create database file");
+        tokio::fs::File::create(db_path)
+            .await
+            .expect("Failed to create database file");
     }
 
     // Connect to SQLite database with proper error handling.
@@ -5643,17 +7928,19 @@ async fn main() {
         .await
         .map_err(|e| format!("Failed to connect to DB: {}", e))
         .expect("Database connection failed");
-    
+
     eprintln!("Connecting to database at: {}", db_url);
-    database::init_db(&db_pool).await
+    database::init_db(&db_pool)
+        .await
         .map_err(|e| format!("Failed to initialize database: {}", e))
         .expect("Database initialization failed");
-    
+
     log::info!("✓ Database initialized successfully");
-    database::populate_db_if_empty(&db_pool).await
+    database::populate_db_if_empty(&db_pool)
+        .await
         .map_err(|e| format!("Failed to populate database: {}", e))
         .expect("Database population check completed");
-    
+
     log::info!("✓ Database population check completed - ready for operations");
 
     let pool_clone = db_pool.clone();
@@ -5667,7 +7954,7 @@ async fn main() {
             // CacheReady/GuildCreate handlers below; none are registered
             // globally. /clone carries default_member_permissions=ADMINISTRATOR
             // and its own single owner gate (is_clone_owner).
-            commands: vec![join(), leave(), stop(), speak(), random(), ask(), translate(), volume(), audio(), soundboard(), restart(), rename(), avatar(), help(), stats(), joke(), disable(), enable(), createvoice(), myvoices(), deletevoice(), clone(), nickname(), rename_user(), move_user(), move_user_menu(), disconnect_user(), disconnect_user_menu(), allow(), deny(), access_list(), eavesdrop(), queue(), skip(), pause(), resume(), nowplaying(), play_url(), userinfo(), serverinfo(), reset_chat(), settings()],
+            commands: vec![join(), leave(), stop(), speak(), random(), ask(), translate(), volume(), audio(), soundboard(), restart(), rename(), avatar(), help(), stats(), ping(), health(), joke(), disable(), enable(), createvoice(), myvoices(), deletevoice(), clone(), nickname(), rename_user(), move_user(), move_user_menu(), disconnect_user(), disconnect_user_menu(), allow(), deny(), access_list(), eavesdrop(), queue(), queue_remove(), queue_clear(), queue_shuffle(), skip(), pause(), resume(), nowplaying(), loop_mode(), play_url(), play_next(), userinfo(), serverinfo(), reset_chat(), settings()],
             command_check: Some(|ctx| Box::pin(command_check(ctx))),
             pre_command: |ctx| {
                 Box::pin(async move {
@@ -5709,41 +7996,40 @@ async fn main() {
                     } else if let poise::FrameworkError::MissingUserPermissions { ctx, .. } = error {
                         let msg = ctx.data().lang.access_admin_only.clone();
                         let _ = ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await;
-                    } else {
-                        if let poise::FrameworkError::Command { ctx, error, .. } = error {
-                            let error_str = error.to_string();
-                            // "Unknown interaction" and "already been acknowledged" happen
-                            // when a command takes long enough that Discord expires the
-                            // interaction token. The command already sent its reply, so
-                            // these are expected and not real errors — log at debug level.
-                            if error_str.contains("Unknown interaction") || error_str.contains("already been acknowledged") {
-                                log::debug!("Command completed but interaction expired (expected for long-running commands): {}", error_str);
-                            } else {
-                                log::error!("Error in command: {}", error_str);
-                                // Track real command errors so /stats can report the bot's health.
-                                ctx.data().error_tracker.record_error(&BotError::CommandError {
-                                    context: "command".to_string(),
-                                    message: error_str.clone(),
-                                });
-                            }
-                            let msg = if error_str.is_empty() {
-                                ctx.data().lang.discord_api_error.clone()
-                            } else {
-                                error_str
-                            };
-                            // If the command already sent a reply (e.g. via ctx.send after
-                            // defer_ephemeral), attempting ctx.send again causes "Interaction
-                            // has already been acknowledged". Wrap in match and silently
-                            // ignore that specific error instead of crashing.
-                            match ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await {
-                                Ok(_) => {}
-                                Err(e) => {
-                                    let e_str = e.to_string();
-                                    if e_str.contains("already been acknowledged") || e_str.contains("Unknown interaction") {
-                                        log::debug!("on_error: could not send error message (interaction already acknowledged): {}", e_str);
-                                    } else {
-                                        log::error!("on_error: failed to send error message: {}", e_str);
-                                    }
+                    } else if let poise::FrameworkError::Command { ctx, error, .. } = error {
+                        let error_str = error.to_string();
+                        // "Unknown interaction" and "already been acknowledged" happen
+                        // when a command takes long enough that Discord expires the
+                        // interaction token. The command already sent its reply, so
+                        // these are expected and not real errors — log at debug level.
+                        if error_str.contains("Unknown interaction") || error_str.contains("already been acknowledged") {
+                            log::debug!("Command completed but interaction expired (expected for long-running commands): {}", error_str);
+                        } else {
+                            log::error!("Error in command: {}", error_str);
+                            metrics::global().record_command_failure();
+                            // Track real command errors so /stats can report the bot's health.
+                            ctx.data().error_tracker.record_error(&BotError::CommandError {
+                                context: "command".to_string(),
+                                message: error_str.clone(),
+                            });
+                        }
+                        let msg = if error_str.is_empty() {
+                            ctx.data().lang.discord_api_error.clone()
+                        } else {
+                            error_str
+                        };
+                        // If the command already sent a reply (e.g. via ctx.send after
+                        // defer_ephemeral), attempting ctx.send again causes "Interaction
+                        // has already been acknowledged". Wrap in match and silently
+                        // ignore that specific error instead of crashing.
+                        match ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await {
+                            Ok(_) => {}
+                            Err(e) => {
+                                let e_str = e.to_string();
+                                if e_str.contains("already been acknowledged") || e_str.contains("Unknown interaction") {
+                                    log::debug!("on_error: could not send error message (interaction already acknowledged): {}", e_str);
+                                } else {
+                                    log::error!("on_error: failed to send error message: {}", e_str);
                                 }
                             }
                         }
@@ -5802,8 +8088,8 @@ async fn main() {
                         }
                     }
                     if let serenity::FullEvent::InteractionCreate { interaction: serenity::Interaction::Component(component) } = event {
-                            let allowed = component_user_allowed(&ctx, data, component).await;
-                            log_component_usage(data, &ctx, component, allowed);
+                            let allowed = component_user_allowed(ctx, data, component).await;
+                            log_component_usage(data, ctx, component, allowed);
                             if !allowed {
                                 let _ = component.create_response(
                                     ctx,
@@ -5813,6 +8099,34 @@ async fn main() {
                                             .ephemeral(true),
                                     ),
                                 ).await;
+                                return Ok(());
+                            }
+                            // Paginated /access-list buttons.
+                            if let Some(page_str) = component.data.custom_id.strip_prefix("access_page:") {
+                                let Some(guild_id) = component.guild_id else { return Ok(()); };
+                                if !is_guild_admin(ctx, guild_id, component.user.id, component.member.as_ref()) {
+                                    let _ = component.create_response(
+                                        ctx,
+                                        serenity::CreateInteractionResponse::Message(
+                                            serenity::CreateInteractionResponseMessage::new()
+                                                .content(&data.lang.access_admin_only)
+                                                .ephemeral(true),
+                                        ),
+                                    ).await;
+                                    return Ok(());
+                                }
+                                if let Ok(page) = page_str.parse::<usize>() {
+                                    let (embed, components, _) =
+                                        build_access_list_page(ctx, data, guild_id, page).await;
+                                    component
+                                        .edit_response(
+                                            ctx,
+                                            serenity::EditInteractionResponse::new()
+                                                .embed(embed)
+                                                .components(components),
+                                        )
+                                        .await?;
+                                }
                                 return Ok(());
                             }
                             // Help button handler — shows command lists by category
@@ -5840,6 +8154,11 @@ async fn main() {
                                         .field("⏸️ /pause", "Mette in pausa la riproduzione", false)
                                         .field("▶️ /resume", "Riprende la riproduzione", false)
                                         .field("🔗 /play", "Riproduce un file audio da URL diretto", false)
+                                        .field("⏭️ /playnext", "Inserisce un audio da URL subito dopo il brano corrente", false)
+                                        .field("🧹 /queue-remove", "Rimuove una traccia dalla coda", false)
+                                        .field("🔥 /queue-clear", "Svuota la coda", false)
+                                        .field("🔀 /queue-shuffle", "Mescola la coda", false)
+                                        .field("🔁 /loop", "Imposta il loop: off, track o queue", false)
                                         .field("↔️ /move", &lang.help_move_desc, false)
                                         .field("🔌 /disconnect", &lang.help_disconnect_desc, false),
                                     "ai" => serenity::CreateEmbed::new()
@@ -5852,6 +8171,8 @@ async fn main() {
                                         .title(&lang.help_title)
                                         .color(0xED4245)
                                         .field("📊 /stats", &lang.help_stats_desc, false)
+                                        .field("🏓 /ping", &lang.help_ping_desc, false)
+                                        .field("🩺 /health", &lang.help_health_desc, false)
                                         .field("🔄 /restart", &lang.help_restart_desc, false)
                                         .field("✏️ /rename", &lang.help_rename_desc, false)
                                         .field("🏷️ /nickname", &lang.help_nickname_desc, false)
@@ -5888,10 +8209,17 @@ async fn main() {
                                         .field("⏸️ /pause", "Mette in pausa la riproduzione", false)
                                         .field("▶️ /resume", "Riprende la riproduzione", false)
                                         .field("🔗 /play", "Riproduce un file audio da URL diretto", false)
+                                        .field("⏭️ /playnext", "Inserisce un audio da URL subito dopo il brano corrente", false)
+                                        .field("🧹 /queue-remove", "Rimuove una traccia dalla coda", false)
+                                        .field("🔥 /queue-clear", "Svuota la coda", false)
+                                        .field("🔀 /queue-shuffle", "Mescola la coda", false)
+                                        .field("🔁 /loop", "Imposta il loop: off, track o queue", false)
                                         .field("🤔 /ask", &lang.help_ask_desc, false)
                                         .field("🌐 /translate", &lang.help_translate_desc, false)
                                         .field("🧹 /reset-chat", "Cancella la memoria della conversazione del server", false)
                                         .field("📊 /stats", &lang.help_stats_desc, false)
+                                        .field("🏓 /ping", &lang.help_ping_desc, false)
+                                        .field("🩺 /health", &lang.help_health_desc, false)
                                         .field("❓ /help", &lang.help_help_desc, false)
                                         .field("🔄 /restart", &lang.help_restart_desc, false)
                                         .field("✏️ /rename", &lang.help_rename_desc, false)
@@ -6096,9 +8424,9 @@ async fn main() {
                                     let mut handler = handler_lock.lock().await;
                                     log::info!("Playing audio file: {}", playback_path);
                                     let source = songbird::input::File::new(playback_path.clone());
-                                    let track = play_with_volume(&ctx, &mut handler, source.into(), &data.volume, guild_id).await;
+                                    let track = play_with_volume(ctx, &mut handler, source.into(), &data.volume, guild_id).await;
                                     attach_temp_cleanup(&track, &playback_path);
-                                    register_track_meta(&track, playback_title(&playback_path), "Replay");
+                                    register_track_meta_with_path(&track, playback_title(&playback_path), "Replay", &playback_path, guild_id);
                                     log::info!("Audio playback started in guild {}", guild_id);
                                     drop(handler);
                                 }
@@ -6163,7 +8491,7 @@ async fn main() {
                                         // Compute the new page and view while holding the lock,
                                         // then drop it before awaiting the network call.
                                         enum PageOutcome {
-                                            View(serenity::CreateEmbed, Vec<serenity::CreateActionRow>),
+                                            View(Box<serenity::CreateEmbed>, Vec<serenity::CreateActionRow>),
                                             Expired,
                                             Missing,
                                         }
@@ -6186,7 +8514,7 @@ async fn main() {
                                                             session.page += 1;
                                                         }
                                                         let (embed, rows) = soundboard_view(session, &session_id, &data.lang);
-                                                        PageOutcome::View(embed, rows)
+                                                        PageOutcome::View(Box::new(embed), rows)
                                                     }
                                                 }
                                                 _ => PageOutcome::Missing,
@@ -6203,7 +8531,7 @@ async fn main() {
                                                         ctx,
                                                         serenity::CreateInteractionResponse::UpdateMessage(
                                                             serenity::CreateInteractionResponseMessage::new()
-                                                                .embed(embed)
+                                                                .embed(*embed)
                                                                 .components(rows),
                                                         ),
                                                     )
@@ -6284,7 +8612,7 @@ async fn main() {
                                                 serenity::CreateInteractionResponse::Defer(serenity::CreateInteractionResponseMessage::new().ephemeral(true)),
                                             )
                                             .await;
-                                        match play_soundboard_item(&ctx, data, guild_id, component.user.id, &item.url, &session.effect).await {
+                                        match play_soundboard_item(ctx, data, guild_id, component.user.id, &item.url, &session.effect).await {
                                             Ok(msg) => {
                                                 // Show a Stop button (like /speak and /random) so
                                                 // playback can be stopped without typing /stop.
@@ -6324,7 +8652,7 @@ async fn main() {
                                     return Ok(());
                                 };
                                 let target_id = serenity::UserId::new(target_id_u64);
-                                if !bot_has_guild_permissions(&ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
+                                if !bot_has_guild_permissions(ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
                                     let _ = component.create_response(
                                         ctx,
                                         serenity::CreateInteractionResponse::Message(
@@ -6386,7 +8714,7 @@ async fn main() {
                 tokio::spawn(async move {
                     cleanup_orphan_files_loop().await;
                 });
-                
+
                 // Initialize error tracker and language settings
                 let lang = lang::Lang::new();
                 let error_tracker = ErrorTracker::new();
@@ -6403,6 +8731,8 @@ async fn main() {
                     .unwrap_or_default();
                 let volume_arc: GuildVolumes =
                     std::sync::Arc::new(std::sync::Mutex::new(persisted_volumes));
+                let _ = VOICE_RUNTIME_CTX.set(ctx.clone());
+                let _ = VOICE_RUNTIME_VOLUME.set(volume_arc.clone());
 
                 // Shared auto-join state: cloned into both poise's Data
                 // (commands) and the background scanner loop, so throttling
@@ -6473,7 +8803,6 @@ async fn main() {
                     lang,
                     error_tracker,
                     volume: volume_arc,
-                    conversations: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                     auto_join_enabled,
                     auto_join_welcome,
                     auto_join_goodbye,
@@ -6487,10 +8816,10 @@ async fn main() {
         })
         .build();
 
-    let intents = serenity::GatewayIntents::non_privileged() 
+    let intents = serenity::GatewayIntents::non_privileged()
         | serenity::GatewayIntents::MESSAGE_CONTENT
         | serenity::GatewayIntents::GUILD_VOICE_STATES;
-    
+
     let mut client = serenity::ClientBuilder::new(token, intents)
         .framework(framework)
         .register_songbird()
@@ -6541,19 +8870,39 @@ mod tests {
     #[test]
     fn public_ip_classification() {
         use std::net::IpAddr;
-        for private in ["127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.1.1", "0.0.0.0", "::1", "fc00::1", "fe80::1"] {
-            assert!(!is_public_ip(private.parse::<IpAddr>().unwrap()), "{private} should be private");
+        for private in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            assert!(
+                !is_public_ip(private.parse::<IpAddr>().unwrap()),
+                "{private} should be private"
+            );
         }
         for public in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
-            assert!(is_public_ip(public.parse::<IpAddr>().unwrap()), "{public} should be public");
+            assert!(
+                is_public_ip(public.parse::<IpAddr>().unwrap()),
+                "{public} should be public"
+            );
         }
     }
 
     #[test]
     fn temp_audio_path_classification() {
         assert!(!is_temp_audio_path("audios/voice_hash.mp3"));
-        assert!(!is_temp_audio_path("/tmp/discord-llm-bot/soundboard/cached.mp3"));
-        assert!(is_temp_audio_path("/tmp/discord-llm-bot/tts_google_hash.mp3"));
+        assert!(!is_temp_audio_path(
+            "/tmp/discord-llm-bot/soundboard/cached.mp3"
+        ));
+        assert!(is_temp_audio_path(
+            "/tmp/discord-llm-bot/tts_google_hash.mp3"
+        ));
     }
 
     #[test]
@@ -6634,7 +8983,9 @@ mod tests {
             Some(format!("audios/Google_{hash}.mp3"))
         );
         assert_eq!(
-            permanent_cache_path_from_temp(&format!("/tmp/x/tts_{uuid}_clone_Sal_woman_{hash}.mp3")),
+            permanent_cache_path_from_temp(&format!(
+                "/tmp/x/tts_{uuid}_clone_Sal_woman_{hash}.mp3"
+            )),
             Some(format!("audios/clone_Sal_{hash}.mp3"))
         );
         // Legacy temp names without the request UUID still resolve.
@@ -6656,8 +9007,14 @@ mod tests {
         assert_eq!(decide_voice_connect(None, 2, false, false), Connect);
         assert_eq!(decide_voice_connect(None, 2, true, false), Connect);
         // Already in the requested channel: nothing to do.
-        assert_eq!(decide_voice_connect(Some(2), 2, false, false), AlreadyInTarget);
-        assert_eq!(decide_voice_connect(Some(2), 2, true, false), AlreadyInTarget);
+        assert_eq!(
+            decide_voice_connect(Some(2), 2, false, false),
+            AlreadyInTarget
+        );
+        assert_eq!(
+            decide_voice_connect(Some(2), 2, true, false),
+            AlreadyInTarget
+        );
         // Member is in the bot's current channel: keep the bot there, even while playing.
         assert_eq!(decide_voice_connect(Some(1), 2, false, true), KeepCurrent);
         assert_eq!(decide_voice_connect(Some(1), 2, true, true), KeepCurrent);
@@ -6693,26 +9050,44 @@ mod tests {
         }
         assert_eq!(store.entries.len(), MAX_TRACK_METAS);
         assert!(!store.entries.contains_key("track-0"));
-        assert!(store.entries.contains_key(&format!("track-{}", MAX_TRACK_METAS)));
+        assert!(store
+            .entries
+            .contains_key(&format!("track-{}", MAX_TRACK_METAS)));
     }
 
     #[test]
     fn plain_google_cache_file_filter_is_strict() {
         let hash = "a".repeat(32);
-        assert!(is_plain_google_cache_file(&format!("audios/Google_{hash}.mp3")));
-        assert!(!is_plain_google_cache_file(&format!("audios/Google_demon_{hash}.mp3")));
-        assert!(!is_plain_google_cache_file(&format!("audios/Google_chipmunk_{hash}.mp3")));
-        assert!(!is_plain_google_cache_file(&format!("audios/clone_Sal_{hash}.mp3")));
-        assert!(!is_plain_google_cache_file(&format!("audios/clone|Sal_{hash}.mp3")));
+        assert!(is_plain_google_cache_file(&format!(
+            "audios/Google_{hash}.mp3"
+        )));
+        assert!(!is_plain_google_cache_file(&format!(
+            "audios/Google_demon_{hash}.mp3"
+        )));
+        assert!(!is_plain_google_cache_file(&format!(
+            "audios/Google_chipmunk_{hash}.mp3"
+        )));
+        assert!(!is_plain_google_cache_file(&format!(
+            "audios/clone_Sal_{hash}.mp3"
+        )));
+        assert!(!is_plain_google_cache_file(&format!(
+            "audios/clone|Sal_{hash}.mp3"
+        )));
         assert!(!is_plain_google_cache_file("audios/Google_short.mp3"));
     }
 
     #[test]
     fn orphan_cleanup_age_threshold() {
         let max_age = std::time::Duration::from_secs(24 * 3600);
-        assert!(!should_remove_by_age(std::time::Duration::from_secs(60), max_age));
+        assert!(!should_remove_by_age(
+            std::time::Duration::from_secs(60),
+            max_age
+        ));
         assert!(should_remove_by_age(max_age, max_age));
-        assert!(should_remove_by_age(max_age + std::time::Duration::from_secs(1), max_age));
+        assert!(should_remove_by_age(
+            max_age + std::time::Duration::from_secs(1),
+            max_age
+        ));
     }
 
     #[test]

@@ -26,31 +26,19 @@ pub enum BotError {
     Configuration(String),
 
     #[error("External API error ({api}): {message}")]
-    ExternalApi {
-        api: String,
-        message: String,
-    },
+    ExternalApi { api: String, message: String },
 
     #[error("File operation error: {0}")]
     FileError(String),
 
     #[error("Command execution error: {context}: {message}")]
-    CommandError {
-        context: String,
-        message: String,
-    },
+    CommandError { context: String, message: String },
 
     #[error("Rate limit exceeded for user {user_id}. Retry after {retry_after}s")]
-    RateLimitExceeded {
-        user_id: u64,
-        retry_after: f32,
-    },
+    RateLimitExceeded { user_id: u64, retry_after: f32 },
 
     #[error("Unexpected error in {context}: {message}")]
-    UnexpectedError {
-        context: String,
-        message: String,
-    },
+    UnexpectedError { context: String, message: String },
 }
 
 impl BotError {
@@ -134,8 +122,17 @@ impl BotError {
     pub fn get_context(&self) -> String {
         match self {
             BotError::Database(msg) => format!("DB: {}", msg),
-            BotError::TtsService { message, voice, fallback } => {
-                format!("TTS [{}{}]: {}", voice, if *fallback { " (fallback)" } else { "" }, message)
+            BotError::TtsService {
+                message,
+                voice,
+                fallback,
+            } => {
+                format!(
+                    "TTS [{}{}]: {}",
+                    voice,
+                    if *fallback { " (fallback)" } else { "" },
+                    message
+                )
             }
             BotError::VoiceConnection(msg) => format!("VOICE: {}", msg),
             BotError::PermissionError(msg) => format!("PERMISSIONS: {}", msg),
@@ -143,8 +140,14 @@ impl BotError {
             BotError::ExternalApi { api, message } => format!("{api}: {}", message),
             BotError::FileError(msg) => format!("FILE: {}", msg),
             BotError::CommandError { context, message } => format!("[{}] {}", context, message),
-            BotError::RateLimitExceeded { user_id, retry_after } => {
-                format!("RATE_LIMIT(user_{}): {:.1}s remaining", user_id, *retry_after)
+            BotError::RateLimitExceeded {
+                user_id,
+                retry_after,
+            } => {
+                format!(
+                    "RATE_LIMIT(user_{}): {:.1}s remaining",
+                    user_id, *retry_after
+                )
             }
             BotError::UnexpectedError { context, message } => format!("[{}] {}", context, message),
         }
@@ -219,9 +222,10 @@ impl ErrorTracker {
     /// Record an error occurrence
     pub fn record_error(&self, error: &BotError) {
         let timestamp = std::time::SystemTime::now();
-        
+
         // Update total error count
-        self.total_errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.total_errors
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         // Track errors by stable variant type (not by formatted message)
         let mut errors_by_type = self.errors_by_type.lock().unwrap();
@@ -239,7 +243,8 @@ impl ErrorTracker {
     /// typed BotError). Only the running total is tracked — there is no
     /// type breakdown or recent-error entry for these.
     pub fn record_incident(&self) {
-        self.total_errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.total_errors
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Total number of recorded errors/incidents.
@@ -250,7 +255,7 @@ impl ErrorTracker {
     /// Get current error statistics
     pub fn get_statistics(&self) -> serde_json::Value {
         let total = self.total_errors.load(std::sync::atomic::Ordering::SeqCst);
-        
+
         let errors_by_type = self.errors_by_type.lock().unwrap();
         let recent_count = self.recent_errors.lock().unwrap().len() as u64;
 
@@ -292,6 +297,21 @@ impl ErrorTracker {
     }
 }
 
+impl Default for ErrorTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for ErrorTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let total = self.total_errors.load(std::sync::atomic::Ordering::SeqCst);
+        f.debug_struct("ErrorTracker")
+            .field("total_errors", &total)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,20 +333,5 @@ mod tests {
         assert_eq!(tracker.get_recent_errors(1).len(), 3);
         let summary = tracker.breakdown_summary();
         assert!(summary.contains("database: 2"));
-    }
-}
-
-impl Default for ErrorTracker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl std::fmt::Debug for ErrorTracker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let total = self.total_errors.load(std::sync::atomic::Ordering::SeqCst);
-        f.debug_struct("ErrorTracker")
-            .field("total_errors", &total)
-            .finish()
     }
 }

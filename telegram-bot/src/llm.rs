@@ -130,29 +130,75 @@ pub fn looks_like_refusal(text: &str) -> bool {
     // Unambiguous refusal phrases — safe as standalone matches.
     const STRONG: &[&str] = &[
         // English
-        "cannot comply", "can't comply", "cannot generate", "can't generate",
-        "cannot fulfill", "cannot fulfil", "can't fulfill", "can't fulfil",
-        "cannot do that", "can't do that", "cannot help with", "can't help with",
-        "cannot provide", "can't provide", "cannot assist", "can't assist",
-        "unable to comply", "unable to fulfill", "unable to fulfil",
-        "unable to help", "unable to assist",
-        "must decline", "have to decline", "will not comply", "won't comply",
-        "as an ai", "i'm an ai", "i am an ai", "as a language model",
-        "against my guidelines", "against my policy", "against my policies",
-        "against the guidelines", "against the policy", "content policy",
-        "not appropriate", "inappropriate content",
-        "i'm not comfortable", "i am not comfortable",
+        "cannot comply",
+        "can't comply",
+        "cannot generate",
+        "can't generate",
+        "cannot fulfill",
+        "cannot fulfil",
+        "can't fulfill",
+        "can't fulfil",
+        "cannot do that",
+        "can't do that",
+        "cannot help with",
+        "can't help with",
+        "cannot provide",
+        "can't provide",
+        "cannot assist",
+        "can't assist",
+        "unable to comply",
+        "unable to fulfill",
+        "unable to fulfil",
+        "unable to help",
+        "unable to assist",
+        "must decline",
+        "have to decline",
+        "will not comply",
+        "won't comply",
+        "as an ai",
+        "i'm an ai",
+        "i am an ai",
+        "as a language model",
+        "against my guidelines",
+        "against my policy",
+        "against my policies",
+        "against the guidelines",
+        "against the policy",
+        "content policy",
+        "not appropriate",
+        "inappropriate content",
+        "i'm not comfortable",
+        "i am not comfortable",
         // Italian
-        "non posso accontentare", "non posso aiutarti", "non posso aiutare",
-        "non posso rispondere", "non posso esaudire", "non posso soddisfare",
-        "non posso complire", "non posso fare questo", "non posso farlo",
-        "non riesco a soddisfare", "non riesco ad aiutarti", "non riesco a complire",
-        "non mi è permesso", "non mi é permesso", "non mi e permesso",
-        "non mi è concesso", "non mi é concesso",
-        "non sono autorizzato", "non sono autorizzata", "non sono in grado",
-        "contro le mie linee guida", "linee guida", "politiche di contenuto",
-        "contenuto inappropriato", "non è appropriato", "non é appropriato",
-        "come modello linguistico", "in quanto modello", "in quanto ia",
+        "non posso accontentare",
+        "non posso aiutarti",
+        "non posso aiutare",
+        "non posso rispondere",
+        "non posso esaudire",
+        "non posso soddisfare",
+        "non posso complire",
+        "non posso fare questo",
+        "non posso farlo",
+        "non riesco a soddisfare",
+        "non riesco ad aiutarti",
+        "non riesco a complire",
+        "non mi è permesso",
+        "non mi é permesso",
+        "non mi e permesso",
+        "non mi è concesso",
+        "non mi é concesso",
+        "non sono autorizzato",
+        "non sono autorizzata",
+        "non sono in grado",
+        "contro le mie linee guida",
+        "linee guida",
+        "politiche di contenuto",
+        "contenuto inappropriato",
+        "non è appropriato",
+        "non é appropriato",
+        "come modello linguistico",
+        "in quanto modello",
+        "in quanto ia",
     ];
     if STRONG.iter().any(|p| lower.contains(p)) {
         return true;
@@ -161,17 +207,29 @@ pub fn looks_like_refusal(text: &str) -> bool {
     // Apology + first-person inability co-occurring covers remaining wordings
     // ("Sorry, I really can't say that", "Mi dispiace, ma non è possibile").
     const APOLOGIES: &[&str] = &[
-        "i'm sorry", "i am sorry", "sorry but", "sorry,",
-        "mi dispiace", "mi spiace", "mi rammarico",
+        "i'm sorry",
+        "i am sorry",
+        "sorry but",
+        "sorry,",
+        "mi dispiace",
+        "mi spiace",
+        "mi rammarico",
     ];
     const INABILITIES: &[&str] = &[
-        "i can't", "i cannot", "i can not", "i won't", "i will not",
-        "i'm unable", "i am unable",
-        "non posso", "non riesco", "non è possibile", "non é possibile",
+        "i can't",
+        "i cannot",
+        "i can not",
+        "i won't",
+        "i will not",
+        "i'm unable",
+        "i am unable",
+        "non posso",
+        "non riesco",
+        "non è possibile",
+        "non é possibile",
     ];
 
-    APOLOGIES.iter().any(|a| lower.contains(a))
-        && INABILITIES.iter().any(|i| lower.contains(i))
+    APOLOGIES.iter().any(|a| lower.contains(a)) && INABILITIES.iter().any(|i| lower.contains(i))
 }
 
 /// Classification of a raw LLM completion for the phrase features.
@@ -198,7 +256,12 @@ fn validate_phrase(raw: &str, expected_user: &str, min_len: usize) -> Option<Str
     // Take only the first line — reasoning models sometimes prepend
     // multi-line reasoning before the actual answer.
     let first_line = trimmed.lines().next().unwrap_or(trimmed);
-    let cleaned = first_line.trim().trim_matches('"').trim_matches('\'').trim().to_string();
+    let cleaned = first_line
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_string();
 
     if cleaned.is_empty() {
         return None;
@@ -235,16 +298,24 @@ fn validate_phrase(raw: &str, expected_user: &str, min_len: usize) -> Option<Str
     // the model returned just "safe" or "user safety: safe"), reject it.
     for pattern in GARBAGE_PATTERNS {
         if lower == *pattern {
-            log::warn!("llm::validate_phrase: rejected garbage response '{}'", cleaned);
+            log::warn!(
+                "llm::validate_phrase: rejected garbage response '{}'",
+                cleaned
+            );
             return None;
         }
         // Also reject "pattern: value" style responses (e.g. "user safety: safe")
-        if lower.starts_with(&format!("{}:", pattern)) || lower.starts_with(&format!("{} :", pattern)) {
+        if lower.starts_with(&format!("{}:", pattern))
+            || lower.starts_with(&format!("{} :", pattern))
+        {
             // But allow if the rest after the colon looks like a real sentence
             // (longer than 15 chars and doesn't look like a label)
             let after_colon = lower.split(':').nth(1).unwrap_or("").trim();
             if after_colon.len() < 15 || GARBAGE_PATTERNS.contains(&after_colon) {
-                log::warn!("llm::validate_phrase: rejected garbage response '{}'", cleaned);
+                log::warn!(
+                    "llm::validate_phrase: rejected garbage response '{}'",
+                    cleaned
+                );
                 return None;
             }
         }
@@ -252,13 +323,19 @@ fn validate_phrase(raw: &str, expected_user: &str, min_len: usize) -> Option<Str
 
     // Reject responses that are too short (likely just a label)
     if cleaned.chars().count() < min_len {
-        log::warn!("llm::validate_phrase: rejected too-short response '{}'", cleaned);
+        log::warn!(
+            "llm::validate_phrase: rejected too-short response '{}'",
+            cleaned
+        );
         return None;
     }
 
     // Reject responses that look like JSON or key-value pairs
     if cleaned.starts_with('{') || cleaned.starts_with('[') || cleaned.contains(":\")") {
-        log::warn!("llm::validate_phrase: rejected JSON-like response '{}'", cleaned);
+        log::warn!(
+            "llm::validate_phrase: rejected JSON-like response '{}'",
+            cleaned
+        );
         return None;
     }
 
@@ -269,7 +346,8 @@ fn validate_phrase(raw: &str, expected_user: &str, min_len: usize) -> Option<Str
     if !lower.contains(&user_lower) && !expected_user.is_empty() {
         log::warn!(
             "llm::validate_phrase: rejected response '{}' (missing username '{}')",
-            cleaned, expected_user
+            cleaned,
+            expected_user
         );
         return None;
     }
@@ -367,7 +445,6 @@ pub async fn ask(
     bot_nickname: &str,
     history: &[ConversationMessage],
 ) -> Result<String, String> {
-
     // Web search: give the LLM fresh web context for the question (MCP
     // gateway first, then SearXNG direct, then DuckDuckGo). Failures are
     // non-fatal — the answer just loses the web context.
@@ -420,13 +497,12 @@ pub async fn ask(
     // Build the messages array: system prompt, conversation history, then
     // the current question. The history allows the LLM to have context of
     // previous questions and answers in this guild.
-    let mut messages: Vec<serde_json::Value> = vec![
-        serde_json::json!({"role": "system", "content": system_prompt})
-    ];
+    let mut messages: Vec<serde_json::Value> =
+        vec![serde_json::json!({"role": "system", "content": system_prompt})];
     // Add conversation history (last 10 messages from this guild)
     // to keep the prompt size manageable.
     let history_len = history.len();
-    let start = if history_len > 10 { history_len - 10 } else { 0 };
+    let start = history_len.saturating_sub(10);
     for msg in &history[start..] {
         messages.push(serde_json::json!({"role": msg.role, "content": msg.content}));
     }
@@ -460,7 +536,6 @@ pub async fn ask(
 /// Uses the same chain as `ask`. The system prompt instructions
 /// tell the LLM to translate without adding commentary.
 pub async fn translate(text: &str, target_lang: &str) -> Result<String, String> {
-
     let lang = std::env::var("LANG").unwrap_or_else(|_| "ita".to_string());
     let bot_lang = match lang.as_str() {
         "eng" => "English",
@@ -479,7 +554,12 @@ pub async fn translate(text: &str, target_lang: &str) -> Result<String, String> 
         serde_json::json!({"role": "user", "content": text}),
     ];
     let raw = gateway(messages, 0.3, false, "translate").await?;
-    let cleaned = raw.trim().trim_matches('"').trim_matches('\'').trim().to_string();
+    let cleaned = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_string();
     if cleaned.is_empty() {
         return Err("llm::translate: empty answer from the gateway".to_string());
     }
@@ -668,7 +748,11 @@ async fn searxng_direct_search(question: &str) -> Option<String> {
             break;
         }
     }
-    if digest.is_empty() { None } else { Some(digest) }
+    if digest.is_empty() {
+        None
+    } else {
+        Some(digest)
+    }
 }
 
 /// Fallback 2: DuckDuckGo HTML endpoint, results scraped from the lite page.
@@ -712,7 +796,11 @@ async fn duckduckgo_search(question: &str) -> Option<String> {
             }
         }
     }
-    if digest.is_empty() { None } else { Some(digest) }
+    if digest.is_empty() {
+        None
+    } else {
+        Some(digest)
+    }
 }
 
 fn strip_tags(s: &str) -> String {

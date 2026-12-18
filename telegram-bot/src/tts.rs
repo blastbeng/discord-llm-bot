@@ -1,7 +1,7 @@
+use crate::audio_effects::compress_and_save_mp3_with_effect;
 use id3::{Tag, TagLike, Version};
 use md5::compute as md5_compute;
 use std::sync::OnceLock;
-use crate::audio_effects::compress_and_save_mp3_with_effect;
 
 /// Shared reqwest client for standard HTTP requests (Google TTS, downloads).
 pub fn http_client() -> &'static reqwest::Client {
@@ -146,13 +146,15 @@ pub struct ClonedVoice {
 /// truth for the actual models; this reads the local name → fish-id registry.
 pub async fn list_cloned_voices() -> Result<Vec<ClonedVoice>, String> {
     let pool = vc_db().await?;
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT name, owner FROM voice_clones ORDER BY created_at",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(rows.into_iter().map(|(name, owner)| ClonedVoice { name, owner }).collect())
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, owner FROM voice_clones ORDER BY created_at")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, owner)| ClonedVoice { name, owner })
+        .collect())
 }
 
 /// Upload `audio` to fish.audio as a new private TTS model titled `name`
@@ -190,7 +192,10 @@ async fn fish_create_model(key: &str, name: &str, audio: Vec<u8>) -> Result<Stri
         .ok()
         .and_then(|v| v.get("_id").and_then(|i| i.as_str()).map(|s| s.to_string()))
         .ok_or_else(|| {
-            format!("fish.audio did not return a model id: {}", extract_api_error(&body))
+            format!(
+                "fish.audio did not return a model id: {}",
+                extract_api_error(&body)
+            )
         })?;
     Ok(model_id)
 }
@@ -224,10 +229,10 @@ async fn purge_voice_cache(name: &str) {
     if let Ok(mut entries) = tokio::fs::read_dir("audios").await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let fname = entry.file_name().to_string_lossy().to_string();
-            if prefixes.iter().any(|p| fname.starts_with(p.as_str())) {
-                if tokio::fs::remove_file(entry.path()).await.is_ok() {
-                    removed += 1;
-                }
+            if prefixes.iter().any(|p| fname.starts_with(p.as_str()))
+                && tokio::fs::remove_file(entry.path()).await.is_ok()
+            {
+                removed += 1;
             }
         }
     }
@@ -241,11 +246,18 @@ async fn purge_voice_cache(name: &str) {
 /// id is stored in the local registry. Voice names are unique per owner — an
 /// existing same-name voice is replaced (its old fish model is deleted and
 /// stale cached MP3s are purged).
-pub async fn create_cloned_voice(name: &str, owner: &str, audio_base64: &str) -> Result<(), String> {
+pub async fn create_cloned_voice(
+    name: &str,
+    owner: &str,
+    audio_base64: &str,
+) -> Result<(), String> {
     let key = fish_api_key().ok_or("fish.audio not configured")?;
     let name = name.trim();
     use base64::Engine as _;
-    let cleaned: String = audio_base64.chars().filter(|c| !c.is_whitespace()).collect();
+    let cleaned: String = audio_base64
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     let audio = base64::engine::general_purpose::STANDARD
         .decode(cleaned)
         .map_err(|_| "could not decode audio sample".to_string())?;
@@ -339,7 +351,11 @@ pub async fn delete_cloned_voice(name: &str, owner: &str) -> Result<(), String> 
 
 /// Generate the MP3 for a cloned voice via fish.audio TTS. Returns raw MP3
 /// bytes (the caller handles caching and effects).
-pub async fn get_tts_cloned(voice: &str, owner: &str, text: &str) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+pub async fn get_tts_cloned(
+    voice: &str,
+    owner: &str,
+    text: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     let key = fish_api_key().ok_or("fish.audio not configured")?;
     let pool = vc_db().await?;
     let voice = voice.trim();
@@ -373,9 +389,9 @@ pub async fn get_tts_cloned(voice: &str, owner: &str, text: &str) -> Result<Vec<
     let model_id = match fish_id.filter(|s| !s.is_empty()) {
         Some(id) => id,
         None => {
-            let sample = sample
-                .filter(|s| !s.is_empty())
-                .ok_or(format!("voice '{voice}' has no fish model and no stored sample"))?;
+            let sample = sample.filter(|s| !s.is_empty()).ok_or(format!(
+                "voice '{voice}' has no fish model and no stored sample"
+            ))?;
             log::info!("get_tts_cloned: re-registering legacy voice '{voice}' on fish.audio");
             let id = fish_create_model(&key, voice, sample).await?;
             sqlx::query("UPDATE voice_clones SET fish_model_id = ? WHERE name = ?")
@@ -430,7 +446,6 @@ fn extract_api_error(body: &str) -> String {
     body.chars().take(160).collect()
 }
 
-
 /// Pick a random voice for the /random command: a random entry from the
 /// built-in Google voices plus every registered cloned voice. Returns
 /// "Google" when the registry is unavailable (degrades gracefully instead of
@@ -443,7 +458,9 @@ pub async fn pick_random_voice() -> String {
         pool.extend(voices.into_iter().map(|v| v.name));
     }
     let mut rng = rand::thread_rng();
-    pool.choose(&mut rng).cloned().unwrap_or_else(|| "Google".to_string())
+    pool.choose(&mut rng)
+        .cloned()
+        .unwrap_or_else(|| "Google".to_string())
 }
 
 /// Check if a voice name is valid (excluding "random"). Cloned voices are
@@ -466,7 +483,10 @@ pub fn is_valid_clone_name(name: &str) -> bool {
 /// current UX), legacy "clone:Name" / "clone|Name" (still honored), while
 /// built-ins ("Google") and "random" never resolve to a clone.
 pub fn clone_voice_name(voice: &str) -> Option<String> {
-    if let Some(name) = voice.strip_prefix("clone:").or_else(|| voice.strip_prefix("clone|")) {
+    if let Some(name) = voice
+        .strip_prefix("clone:")
+        .or_else(|| voice.strip_prefix("clone|"))
+    {
         return Some(name.to_string());
     }
     if is_valid_clone_name(voice) && !AVAILABLE_VOICES.contains(&voice) {
@@ -536,7 +556,11 @@ pub fn write_id3_tags(file_path: &str, artist: &str, title: &str, lyrics: &str) 
         text: lyrics.to_string(),
     });
     if let Err(e) = tag.write_to_path(file_path, Version::Id3v24) {
-        log::warn!("write_id3_tags: failed to write tags to {}: {}", file_path, e);
+        log::warn!(
+            "write_id3_tags: failed to write tags to {}: {}",
+            file_path,
+            e
+        );
     }
 }
 
@@ -565,15 +589,23 @@ pub fn get_file_path_with_effect(voice: &str, text: &str, effect: &str) -> Strin
     } else {
         format!("audios/{}_{}.mp3", voice_token, hash)
     };
-    log::debug!("get_file_path: voice={}, text={}, effect={}, path={}", voice, text, effect, file_path);
+    log::debug!(
+        "get_file_path: voice={}, text={}, effect={}, path={}",
+        voice,
+        text,
+        effect,
+        file_path
+    );
     file_path
 }
 
-
-
-
-pub async fn get_tts_google(text: &str) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-    log::debug!("get_tts_google: requesting TTS for text length {}", text.len());
+pub async fn get_tts_google(
+    text: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    log::debug!(
+        "get_tts_google: requesting TTS for text length {}",
+        text.len()
+    );
     let lang = std::env::var("LANG").unwrap_or_else(|_| "ita".to_string());
     let tts_lang = match lang.as_str() {
         "eng" => "en",
@@ -598,10 +630,16 @@ pub async fn get_tts_google(text: &str) -> Result<Vec<u8>, Box<dyn std::error::E
         {
             Ok(r) => r,
             Err(e) => {
-                log::warn!("get_tts_google: attempt {}/{} failed: {}", attempt, max_attempts, e);
+                log::warn!(
+                    "get_tts_google: attempt {}/{} failed: {}",
+                    attempt,
+                    max_attempts,
+                    e
+                );
                 last_error = Some(e.to_string());
                 if attempt < max_attempts {
-                    tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64))
+                        .await;
                     continue;
                 }
                 return Err(last_error.unwrap().into());
@@ -609,7 +647,12 @@ pub async fn get_tts_google(text: &str) -> Result<Vec<u8>, Box<dyn std::error::E
         };
 
         if !resp.status().is_success() {
-            log::warn!("get_tts_google: attempt {}/{} returned status {}", attempt, max_attempts, resp.status());
+            log::warn!(
+                "get_tts_google: attempt {}/{} returned status {}",
+                attempt,
+                max_attempts,
+                resp.status()
+            );
             last_error = Some(format!("Google TTS returned status: {}", resp.status()));
             if attempt < max_attempts {
                 tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64)).await;
@@ -621,8 +664,14 @@ pub async fn get_tts_google(text: &str) -> Result<Vec<u8>, Box<dyn std::error::E
         let bytes = resp.bytes().await?.to_vec();
 
         if bytes.len() < 100 {
-            log::warn!("get_tts_google: attempt {}/{} returned only {} bytes", attempt, max_attempts, bytes.len());
-            last_error = Some("Google TTS returned too few bytes, possibly an error page".to_string());
+            log::warn!(
+                "get_tts_google: attempt {}/{} returned only {} bytes",
+                attempt,
+                max_attempts,
+                bytes.len()
+            );
+            last_error =
+                Some("Google TTS returned too few bytes, possibly an error page".to_string());
             if attempt < max_attempts {
                 tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64)).await;
                 continue;
@@ -637,7 +686,9 @@ pub async fn get_tts_google(text: &str) -> Result<Vec<u8>, Box<dyn std::error::E
     // Unreachable: every loop iteration either returns Ok/Err or continues.
     // Kept to satisfy the compiler's exhaustiveness check.
     #[allow(unreachable_code)]
-    Err(last_error.unwrap_or_else(|| "Google TTS: all attempts failed".to_string()).into())
+    Err(last_error
+        .unwrap_or_else(|| "Google TTS: all attempts failed".to_string())
+        .into())
 }
 
 pub struct TtsResult {
@@ -650,7 +701,10 @@ pub struct TtsResult {
 }
 
 #[allow(dead_code)] // Used by the Discord bot's background generator, not by this bot
-pub async fn get_or_generate_tts(text: &str, voice: &str) -> Result<TtsResult, Box<dyn std::error::Error + Send + Sync>> {
+pub async fn get_or_generate_tts(
+    text: &str,
+    voice: &str,
+) -> Result<TtsResult, Box<dyn std::error::Error + Send + Sync>> {
     get_or_generate_tts_with_effect(text, voice, "none").await
 }
 
@@ -678,10 +732,15 @@ async fn apply_effect_to_temp(
     Ok(temp_path)
 }
 
-pub async fn get_or_generate_tts_with_effect(text: &str, voice: &str, effect: &str) -> Result<TtsResult, Box<dyn std::error::Error + Send + Sync>> {
+pub async fn get_or_generate_tts_with_effect(
+    text: &str,
+    voice: &str,
+    effect: &str,
+) -> Result<TtsResult, Box<dyn std::error::Error + Send + Sync>> {
     let save_mp3 = std::env::var("SAVE_MP3_ON_DISK")
         .unwrap_or_else(|_| "false".to_string())
-        .to_lowercase() == "true";
+        .to_lowercase()
+        == "true";
     let apply_effect = effect != "none" && effect != "random";
 
     // 1) CACHE CHECK — the cache stores only PLAIN (no-effect) audio. When an
@@ -690,14 +749,25 @@ pub async fn get_or_generate_tts_with_effect(text: &str, voice: &str, effect: &s
     if save_mp3 {
         // Plain audio for the requested voice.
         let plain_path = get_file_path(voice, text);
-        log::debug!("get_or_generate_tts: checking plain cache for {}", plain_path);
+        log::debug!(
+            "get_or_generate_tts: checking plain cache for {}",
+            plain_path
+        );
         if tokio::fs::try_exists(&plain_path).await.unwrap_or(false) {
             log::info!("get_or_generate_tts: plain cache hit for {}", plain_path);
             if apply_effect {
                 let temp_path = apply_effect_to_temp(&plain_path, text, effect, voice).await?;
-                return Ok(TtsResult { file_path: temp_path, actual_voice: voice.to_string(), fallback_used: None });
+                return Ok(TtsResult {
+                    file_path: temp_path,
+                    actual_voice: voice.to_string(),
+                    fallback_used: None,
+                });
             }
-            return Ok(TtsResult { file_path: plain_path, actual_voice: voice.to_string(), fallback_used: None });
+            return Ok(TtsResult {
+                file_path: plain_path,
+                actual_voice: voice.to_string(),
+                fallback_used: None,
+            });
         }
     }
 
@@ -709,7 +779,10 @@ pub async fn get_or_generate_tts_with_effect(text: &str, voice: &str, effect: &s
     // via fallback_used so the command can warn the user instead of silently
     // playing a different voice.
     if let Some(clone_name) = clone_voice_name(voice) {
-        log::info!("get_or_generate_tts: generating CLONED TTS for voice {}", voice);
+        log::info!(
+            "get_or_generate_tts: generating CLONED TTS for voice {}",
+            voice
+        );
         let owner = std::env::var("VOICECLONE_SHARED_OWNER").unwrap_or_default();
         let bytes_result = get_tts_cloned(&clone_name, &owner, text).await;
         let (bytes, fallback_used) = match bytes_result {
@@ -717,13 +790,19 @@ pub async fn get_or_generate_tts_with_effect(text: &str, voice: &str, effect: &s
             Err(e) => {
                 log::warn!(
                     "get_or_generate_tts: clone '{}' unavailable ({}); falling back to Google TTS",
-                    clone_name, e
+                    clone_name,
+                    e
                 );
                 (
                     get_tts_google(text).await.map_err(|ge| {
-                        format!("clone '{clone_name}' failed ({e}) and Google TTS also failed ({ge})")
+                        format!(
+                            "clone '{clone_name}' failed ({e}) and Google TTS also failed ({ge})"
+                        )
                     })?,
-                    Some(format!("⚠️ Voce clonata '{}' non disponibile ({}), sto usando Google", clone_name, e)),
+                    Some(format!(
+                        "⚠️ Voce clonata '{}' non disponibile ({}), sto usando Google",
+                        clone_name, e
+                    )),
                 )
             }
         };
@@ -746,16 +825,32 @@ pub async fn get_or_generate_tts_with_effect(text: &str, voice: &str, effect: &s
                 // sidecar tags (lets /random recover the original sentence).
                 write_id3_tags(&plain_path, &format!("clone:{actual_voice}"), text, text);
             }
-            return Ok(TtsResult { file_path: plain_path, actual_voice: voice.to_string(), fallback_used: None });
+            return Ok(TtsResult {
+                file_path: plain_path,
+                actual_voice: voice.to_string(),
+                fallback_used: None,
+            });
         }
 
-        let temp_dir = std::env::var("TMP_DIR").unwrap_or_else(|_| "/tmp/discord-llm-bot".to_string());
+        let temp_dir =
+            std::env::var("TMP_DIR").unwrap_or_else(|_| "/tmp/discord-llm-bot".to_string());
         let hash = format!("{:x}", md5_compute(text));
         tokio::fs::create_dir_all(&temp_dir).await?;
         let temp_path = if apply_effect {
-            format!("{}/tts_{}_{}_{}.mp3", temp_dir, get_voice_token(&actual_voice).replace('|', "_"), effect, hash)
+            format!(
+                "{}/tts_{}_{}_{}.mp3",
+                temp_dir,
+                get_voice_token(&actual_voice).replace('|', "_"),
+                effect,
+                hash
+            )
         } else {
-            format!("{}/tts_{}_{}.mp3", temp_dir, get_voice_token(&actual_voice).replace('|', "_"), hash)
+            format!(
+                "{}/tts_{}_{}.mp3",
+                temp_dir,
+                get_voice_token(&actual_voice).replace('|', "_"),
+                hash
+            )
         };
         if apply_effect {
             compress_and_save_mp3_with_effect(bytes, &temp_path, effect).await?;
@@ -767,7 +862,11 @@ pub async fn get_or_generate_tts_with_effect(text: &str, voice: &str, effect: &s
             tokio::time::sleep(std::time::Duration::from_secs(300)).await;
             let _ = tokio::fs::remove_file(&path_clone).await;
         });
-        return Ok(TtsResult { file_path: temp_path, actual_voice, fallback_used });
+        return Ok(TtsResult {
+            file_path: temp_path,
+            actual_voice,
+            fallback_used,
+        });
     }
 
     log::info!("get_or_generate_tts: generating TTS for voice {}", voice);
@@ -802,7 +901,11 @@ pub async fn get_or_generate_tts_with_effect(text: &str, voice: &str, effect: &s
                     tokio::time::sleep(std::time::Duration::from_secs(300)).await;
                     let _ = tokio::fs::remove_file(&path_clone).await;
                 });
-                return Ok(TtsResult { file_path: temp_path, actual_voice, fallback_used: None });
+                return Ok(TtsResult {
+                    file_path: temp_path,
+                    actual_voice,
+                    fallback_used: None,
+                });
             } else {
                 tokio::fs::write(&plain_path, &bytes).await?;
                 // The title is the spoken text, the artist is the voice.
@@ -810,7 +913,11 @@ pub async fn get_or_generate_tts_with_effect(text: &str, voice: &str, effect: &s
             }
         }
         // Plain audio now cached — return it (no effect path).
-        return Ok(TtsResult { file_path: plain_path, actual_voice, fallback_used: None });
+        return Ok(TtsResult {
+            file_path: plain_path,
+            actual_voice,
+            fallback_used: None,
+        });
     }
 
     // 4) Disk saving disabled — write plain or effected audio to a temp file.
@@ -830,5 +937,9 @@ pub async fn get_or_generate_tts_with_effect(text: &str, voice: &str, effect: &s
         tokio::time::sleep(std::time::Duration::from_secs(300)).await;
         let _ = tokio::fs::remove_file(&path_clone).await;
     });
-    Ok(TtsResult { file_path: temp_path, actual_voice, fallback_used: None })
+    Ok(TtsResult {
+        file_path: temp_path,
+        actual_voice,
+        fallback_used: None,
+    })
 }

@@ -47,7 +47,11 @@ fn grants_untimeout(p: Permissions) -> bool {
 /// Discord sometimes returns `permissions: null` in the member payload
 /// (observed live), so when that field is absent we compute effective
 /// permissions from the guild's role list, restricted to the member's roles.
-async fn member_has_untimeout_right(ctx: &Context, guild_id: serenity::model::id::GuildId, m: &Member) -> bool {
+async fn member_has_untimeout_right(
+    ctx: &Context,
+    guild_id: serenity::model::id::GuildId,
+    m: &Member,
+) -> bool {
     if let Some(p) = m.permissions {
         return grants_untimeout(p);
     }
@@ -63,7 +67,8 @@ async fn member_has_untimeout_right(ctx: &Context, guild_id: serenity::model::id
         Err(e) => {
             log::warn!(
                 "voice_timeout: bot is timed out in guild {} but role lookup failed: {}",
-                guild_id, e
+                guild_id,
+                e
             );
             false
         }
@@ -100,7 +105,8 @@ pub async fn ensure_bot_not_timed_out(ctx: &Context, guild_id: serenity::model::
         Err(e) => {
             log::warn!(
                 "voice_timeout: member lookup failed in guild {}: {}",
-                guild_id, e
+                guild_id,
+                e
             );
             return;
         }
@@ -129,8 +135,14 @@ pub async fn ensure_bot_not_timed_out(ctx: &Context, guild_id: serenity::model::
     // which is what the check above verifies.
     match ctx
         .http
-        .edit_member(guild_id, bot_user_id, &EditMember::default().enable_communication(), None)
-        .await {
+        .edit_member(
+            guild_id,
+            bot_user_id,
+            &EditMember::default().enable_communication(),
+            None,
+        )
+        .await
+    {
         Ok(_) => {
             log::info!(
                 "voice_timeout: bot was timed out in guild {}, self-untimeout applied",
@@ -138,7 +150,11 @@ pub async fn ensure_bot_not_timed_out(ctx: &Context, guild_id: serenity::model::
             );
         }
         Err(e) => {
-            log::warn!("voice_timeout: failed to self-untimeout in guild {}: {}", guild_id, e);
+            log::warn!(
+                "voice_timeout: failed to self-untimeout in guild {}: {}",
+                guild_id,
+                e
+            );
         }
     }
 }
@@ -151,7 +167,13 @@ mod tests {
     fn timeout_check_cache_window() {
         let start = Instant::now();
         assert!(!should_skip_timeout_check(None, start));
-        assert!(should_skip_timeout_check(Some(start), start + Duration::from_secs(60)));
-        assert!(!should_skip_timeout_check(Some(start), start + TIMEOUT_CHECK_TTL));
+        assert!(should_skip_timeout_check(
+            Some(start),
+            start + Duration::from_secs(60)
+        ));
+        assert!(!should_skip_timeout_check(
+            Some(start),
+            start + TIMEOUT_CHECK_TTL
+        ));
     }
 }

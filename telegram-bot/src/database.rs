@@ -2,7 +2,7 @@ use sqlx::SqlitePool;
 
 pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     log::debug!("init_db: creating tables if not exists");
-    
+
     // Create sentences table with additional metadata columns.
     // If the table already exists from the old Python bot (which only had
     // id + sentence), CREATE TABLE IF NOT EXISTS is a no-op and we rely on
@@ -14,7 +14,25 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             usage_count INTEGER DEFAULT 0,
             last_used_at TIMESTAMP
-        )"
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // Persistent tokens for inline Play buttons. Stored in SQLite so buttons
+    // in previously sent messages keep working across bot restarts.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS telegram_play_tokens (
+            token TEXT PRIMARY KEY,
+            sentence TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_telegram_play_tokens_created
+         ON telegram_play_tokens(created_at)",
     )
     .execute(pool)
     .await?;
@@ -22,33 +40,37 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Migrate legacy Python bot tables that only had id + sentence columns.
     // SQLite doesn't support ADD COLUMN IF NOT EXISTS, so we check
     // PRAGMA table_info and add columns conditionally.
-    let columns: Vec<(String, String)> = sqlx::query_as(
-        "SELECT name, type FROM pragma_table_info('sentences')"
-    )
-    .fetch_all(pool)
-    .await?;
-    
-    let existing: std::collections::HashSet<String> = columns.iter().map(|(n, _)| n.to_lowercase()).collect();
-    
+    let columns: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, type FROM pragma_table_info('sentences')")
+            .fetch_all(pool)
+            .await?;
+
+    let existing: std::collections::HashSet<String> =
+        columns.iter().map(|(n, _)| n.to_lowercase()).collect();
+
     if !existing.contains("created_at") {
         log::info!("init_db: migrating legacy table — adding created_at column");
         // SQLite does not allow non-constant defaults like CURRENT_TIMESTAMP
         // in ALTER TABLE ADD COLUMN. Add the column without a default, then
         // backfill existing rows so they have a valid timestamp.
         sqlx::query("ALTER TABLE sentences ADD COLUMN created_at TIMESTAMP")
-            .execute(pool).await?;
+            .execute(pool)
+            .await?;
         sqlx::query("UPDATE sentences SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL")
-            .execute(pool).await?;
+            .execute(pool)
+            .await?;
     }
     if !existing.contains("usage_count") {
         log::info!("init_db: migrating legacy table — adding usage_count column");
         sqlx::query("ALTER TABLE sentences ADD COLUMN usage_count INTEGER DEFAULT 0")
-            .execute(pool).await?;
+            .execute(pool)
+            .await?;
     }
     if !existing.contains("last_used_at") {
         log::info!("init_db: migrating legacy table — adding last_used_at column");
         sqlx::query("ALTER TABLE sentences ADD COLUMN last_used_at TIMESTAMP")
-            .execute(pool).await?;
+            .execute(pool)
+            .await?;
     }
 
     // The legacy Python DB has an index on sentence but no UNIQUE constraint.
@@ -60,15 +82,17 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // the leftover table. This also makes the migration below safe to run
     // again without tripping "table sentences_old already exists".
     let old_exists: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sentences_old'"
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sentences_old'",
     )
     .fetch_one(pool)
     .await?;
     if old_exists > 0 {
-        log::info!("init_db: found leftover sentences_old from an interrupted migration — recovering");
+        log::info!(
+            "init_db: found leftover sentences_old from an interrupted migration — recovering"
+        );
         sqlx::query(
             "INSERT OR IGNORE INTO sentences (id, sentence, created_at, usage_count, last_used_at)
-             SELECT id, sentence, created_at, usage_count, last_used_at FROM sentences_old"
+             SELECT id, sentence, created_at, usage_count, last_used_at FROM sentences_old",
         )
         .execute(pool)
         .await?;
@@ -98,7 +122,7 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         // (only a plain, non-unique index on sentence).
         let unique_auto_index: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_index_list('sentences')
-             WHERE \"unique\" = 1 AND origin = 'u'"
+             WHERE \"unique\" = 1 AND origin = 'u'",
         )
         .fetch_one(pool)
         .await?;
@@ -112,7 +136,7 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         let result = sqlx::query(
             "DELETE FROM sentences WHERE id NOT IN (
                 SELECT MIN(id) FROM sentences GROUP BY sentence
-            )"
+            )",
         )
         .execute(pool)
         .await?;
@@ -132,7 +156,7 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 usage_count INTEGER DEFAULT 0,
                 last_used_at TIMESTAMP
-            )"
+            )",
         )
         .execute(pool)
         .await?;
@@ -140,7 +164,7 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO sentences (id, sentence, created_at, usage_count, last_used_at)
              SELECT id, sentence, created_at, usage_count, last_used_at
-             FROM sentences_old"
+             FROM sentences_old",
         )
         .execute(pool)
         .await?;
@@ -160,31 +184,35 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let dupe_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sentences WHERE id NOT IN (
             SELECT MIN(id) FROM sentences GROUP BY sentence
-        )"
+        )",
     )
     .fetch_one(pool)
     .await?;
 
     if dupe_count > 0 {
-        log::info!("init_db: found {} duplicate sentences, removing them", dupe_count);
+        log::info!(
+            "init_db: found {} duplicate sentences, removing them",
+            dupe_count
+        );
         let result = sqlx::query(
             "DELETE FROM sentences WHERE id NOT IN (
                 SELECT MIN(id) FROM sentences GROUP BY sentence
-            )"
+            )",
         )
         .execute(pool)
         .await?;
-        log::info!("init_db: removed {} duplicate sentences", result.rows_affected());
+        log::info!(
+            "init_db: removed {} duplicate sentences",
+            result.rows_affected()
+        );
     } else {
         log::debug!("init_db: no duplicate sentences found");
     }
 
     // Create index for better query performance
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_sentence ON sentences(sentence)"
-    )
-    .execute(pool)
-    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_sentence ON sentences(sentence)")
+        .execute(pool)
+        .await?;
 
     log::debug!("init_db: database schema initialized successfully");
     Ok(())
@@ -192,31 +220,84 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 
 pub async fn insert_sentence(pool: &SqlitePool, sentence: &str) -> Result<(), sqlx::Error> {
     log::debug!("insert_sentence: inserting '{}'", sentence);
-    
+
     // Insert or update sentence with usage counter increment
     let result = sqlx::query(
-        "INSERT INTO sentences (sentence, created_at, usage_count) 
+        "INSERT INTO sentences (sentence, created_at, usage_count)
          VALUES (?, CURRENT_TIMESTAMP, 1)
-         ON CONFLICT(sentence) DO UPDATE SET 
+         ON CONFLICT(sentence) DO UPDATE SET
             usage_count = usage_count + 1,
-            last_used_at = CURRENT_TIMESTAMP"
+            last_used_at = CURRENT_TIMESTAMP",
     )
     .bind(sentence)
     .execute(pool)
     .await?;
 
     let rows_affected = result.rows_affected();
-    log::debug!("insert_sentence: {} rows affected for sentence", rows_affected);
+    log::debug!(
+        "insert_sentence: {} rows affected for sentence",
+        rows_affected
+    );
     Ok(())
+}
+
+/// Persist a Play button token, pruning expired rows and enforcing a maximum
+/// number of stored tokens (oldest entries are evicted first).
+pub async fn save_play_token(
+    pool: &SqlitePool,
+    token: &str,
+    sentence: &str,
+    created_at: i64,
+    expires_before: i64,
+    max_tokens: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM telegram_play_tokens WHERE created_at < ?")
+        .bind(expires_before)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT OR REPLACE INTO telegram_play_tokens (token, sentence, created_at)
+         VALUES (?, ?, ?)",
+    )
+    .bind(token)
+    .bind(sentence)
+    .bind(created_at)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "DELETE FROM telegram_play_tokens
+         WHERE token NOT IN (
+             SELECT token FROM telegram_play_tokens
+             ORDER BY created_at DESC LIMIT ?
+         )",
+    )
+    .bind(max_tokens)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Resolve a non-expired Play token to its original sentence.
+pub async fn resolve_play_token(
+    pool: &SqlitePool,
+    token: &str,
+    min_created_at: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT sentence FROM telegram_play_tokens
+         WHERE token = ? AND created_at >= ?",
+    )
+    .bind(token)
+    .bind(min_created_at)
+    .fetch_optional(pool)
+    .await
 }
 
 /// Fetch one random sentence without loading the whole table in memory.
 pub async fn select_random_sentence(pool: &SqlitePool) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT sentence FROM sentences ORDER BY RANDOM() LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await
+    sqlx::query_scalar::<_, String>("SELECT sentence FROM sentences ORDER BY RANDOM() LIMIT 1")
+        .fetch_optional(pool)
+        .await
 }
 
 /// Fetch up to `limit` random sentences (used as bounded /ask context).
@@ -224,12 +305,10 @@ pub async fn select_random_sentences(
     pool: &SqlitePool,
     limit: i64,
 ) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT sentence FROM sentences ORDER BY RANDOM() LIMIT ?",
-    )
-    .bind(limit.max(0))
-    .fetch_all(pool)
-    .await
+    sqlx::query_scalar::<_, String>("SELECT sentence FROM sentences ORDER BY RANDOM() LIMIT ?")
+        .bind(limit.max(0))
+        .fetch_all(pool)
+        .await
 }
 
 /// Fetch sentences ordered by least-used first, for the background generator.
@@ -237,16 +316,21 @@ pub async fn select_random_sentences(
 /// commands, this deterministic ordering ensures the generator processes the
 /// least-cached sentences first and eventually covers all entries.
 #[allow(dead_code)] // Used by the Discord bot's background generator, not by this bot
-pub async fn select_sentences_for_generation(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
+pub async fn select_sentences_for_generation(
+    pool: &SqlitePool,
+) -> Result<Vec<String>, sqlx::Error> {
     log::debug!("select_sentences_for_generation: fetching sentences ordered by usage_count ASC");
     let rows = sqlx::query_scalar::<_, String>(
-        "SELECT sentence FROM sentences 
-         ORDER BY usage_count ASC, created_at ASC"
+        "SELECT sentence FROM sentences
+         ORDER BY usage_count ASC, created_at ASC",
     )
     .fetch_all(pool)
     .await?;
 
-    log::debug!("select_sentences_for_generation: retrieved {} sentences", rows.len());
+    log::debug!(
+        "select_sentences_for_generation: retrieved {} sentences",
+        rows.len()
+    );
     Ok(rows)
 }
 
@@ -274,7 +358,10 @@ pub async fn select_random_like_sentence(
     .fetch_optional(pool)
     .await?;
     if row.is_none() {
-        log::warn!("select_random_like_sentence: no sentences found matching pattern '{}'", text);
+        log::warn!(
+            "select_random_like_sentence: no sentences found matching pattern '{}'",
+            text
+        );
     }
     Ok(row)
 }
@@ -285,13 +372,16 @@ pub async fn populate_db_if_empty(pool: &SqlitePool) -> Result<(), sqlx::Error> 
         .await?;
 
     log::debug!("populate_db_if_empty: current sentence count = {}", count);
-    
+
     if count == 0 {
         // Database is empty, populate from file
         populate_from_file(pool).await?;
     } else {
         // Check if there are new entries in the file that need to be added
-        log::info!("Database already has {} sentences. Checking for updates...", count);
+        log::info!(
+            "Database already has {} sentences. Checking for updates...",
+            count
+        );
         update_existing_database(pool).await?;
     }
 
@@ -300,14 +390,19 @@ pub async fn populate_db_if_empty(pool: &SqlitePool) -> Result<(), sqlx::Error> 
 
 /// Populate database from config/sentences.txt file
 async fn populate_from_file(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    if !tokio::fs::try_exists("config/sentences.txt").await.unwrap_or(false) {
+    if !tokio::fs::try_exists("config/sentences.txt")
+        .await
+        .unwrap_or(false)
+    {
         log::warn!("populate_db_if_empty: no sentences.txt file found for population");
         return Ok(());
     }
 
     log::info!("Populating database from config/sentences.txt...");
-    let contents = tokio::fs::read_to_string("config/sentences.txt").await.unwrap_or_default();
-    
+    let contents = tokio::fs::read_to_string("config/sentences.txt")
+        .await
+        .unwrap_or_default();
+
     if contents.is_empty() {
         log::warn!("populate_db_if_empty: sentences.txt file is empty");
         return Ok(());
@@ -322,14 +417,19 @@ async fn populate_from_file(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         }
     }
 
-    log::info!("Database populated successfully: {} sentences added", inserted_count);
+    log::info!(
+        "Database populated successfully: {} sentences added",
+        inserted_count
+    );
     Ok(())
 }
 
 /// Update existing database with new or modified sentences from file
 async fn update_existing_database(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let contents = tokio::fs::read_to_string("config/sentences.txt").await.unwrap_or_default();
-    
+    let contents = tokio::fs::read_to_string("config/sentences.txt")
+        .await
+        .unwrap_or_default();
+
     if contents.is_empty() {
         log::debug!("update_existing_database: no sentences file content available");
         return Ok(());
@@ -337,14 +437,17 @@ async fn update_existing_database(pool: &SqlitePool) -> Result<(), sqlx::Error> 
 
     // Get current database sentences for comparison, deterministically sorted.
     // No randomization needed here — we just need a stable set to diff against.
-    let existing_sentences: Vec<String> = sqlx::query_scalar(
-        "SELECT sentence FROM sentences ORDER BY sentence"
-    )
-    .fetch_all(pool)
-    .await?;
-    let existing_set: std::collections::HashSet<String> = existing_sentences.iter().cloned().collect();
+    let existing_sentences: Vec<String> =
+        sqlx::query_scalar("SELECT sentence FROM sentences ORDER BY sentence")
+            .fetch_all(pool)
+            .await?;
+    let existing_set: std::collections::HashSet<String> =
+        existing_sentences.iter().cloned().collect();
 
-    log::info!("update_existing_database: {} sentences in database", existing_sentences.len());
+    log::info!(
+        "update_existing_database: {} sentences in database",
+        existing_sentences.len()
+    );
 
     // Insert any new sentences from file
     let mut updated_count = 0;
@@ -356,8 +459,11 @@ async fn update_existing_database(pool: &SqlitePool) -> Result<(), sqlx::Error> 
         }
     }
 
-    log::info!("update_existing_database: {} new sentences added", updated_count);
-    
+    log::info!(
+        "update_existing_database: {} new sentences added",
+        updated_count
+    );
+
     // Log database statistics
     let stats = get_db_statistics(pool).await?;
     log::info!("Database statistics: {}", stats);
@@ -368,24 +474,116 @@ async fn update_existing_database(pool: &SqlitePool) -> Result<(), sqlx::Error> 
 /// Get comprehensive database statistics
 pub async fn get_db_statistics(pool: &SqlitePool) -> Result<String, sqlx::Error> {
     // Fetch various metrics from the database
-    let total_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sentences").fetch_one(pool).await?;
-    
+    let total_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sentences")
+        .fetch_one(pool)
+        .await?;
+
     // COALESCE handles the empty-database case: MIN/MAX/AVG return NULL when
     // there are no rows, which would otherwise fail to deserialize into i64/f64.
-    let min_usage: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MIN(usage_count), 0) FROM sentences"
-    ).fetch_one(pool).await?;
+    let min_usage: i64 = sqlx::query_scalar("SELECT COALESCE(MIN(usage_count), 0) FROM sentences")
+        .fetch_one(pool)
+        .await?;
 
-    let max_usage: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(usage_count), 0) FROM sentences"
-    ).fetch_one(pool).await?;
+    let max_usage: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(usage_count), 0) FROM sentences")
+        .fetch_one(pool)
+        .await?;
 
-    let avg_usage: f64 = sqlx::query_scalar::<_, f64>(
-        "SELECT COALESCE(AVG(usage_count), 0) FROM sentences"
-    ).fetch_one(pool).await?;
+    let avg_usage: f64 =
+        sqlx::query_scalar::<_, f64>("SELECT COALESCE(AVG(usage_count), 0) FROM sentences")
+            .fetch_one(pool)
+            .await?;
 
     Ok(format!(
         "Total: {} | Min Usage: {} | Max Usage: {} | Avg Usage: {:.2}",
         total_count, min_usage, max_usage, avg_usage
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn test_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        init_db(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn play_tokens_persist_and_expire() {
+        let pool = test_pool().await;
+        save_play_token(&pool, "tok1", "frase uno", 1000, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_play_token(&pool, "tok1", 1000)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("frase uno")
+        );
+        // Expired tokens are not returned.
+        assert!(resolve_play_token(&pool, "tok1", 1001)
+            .await
+            .unwrap()
+            .is_none());
+        // Saving with a later cutoff prunes the expired row.
+        save_play_token(&pool, "tok2", "frase due", 2000, 1500, 10)
+            .await
+            .unwrap();
+        assert!(resolve_play_token(&pool, "tok1", 0)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            resolve_play_token(&pool, "tok2", 0)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("frase due")
+        );
+    }
+
+    #[tokio::test]
+    async fn play_tokens_cap_to_newest() {
+        let pool = test_pool().await;
+        for i in 0..5 {
+            save_play_token(
+                &pool,
+                &format!("tok{}", i),
+                &format!("frase {}", i),
+                100 + i,
+                0,
+                3,
+            )
+            .await
+            .unwrap();
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM telegram_play_tokens")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 3);
+        assert!(resolve_play_token(&pool, "tok0", 0)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(resolve_play_token(&pool, "tok1", 0)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(resolve_play_token(&pool, "tok2", 0)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(resolve_play_token(&pool, "tok4", 0)
+            .await
+            .unwrap()
+            .is_some());
+    }
 }

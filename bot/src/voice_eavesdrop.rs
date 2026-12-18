@@ -1,54 +1,39 @@
-use std::sync::Arc;
-use rand::Rng;
-use sqlx::SqlitePool;
-use serenity::all::{ChannelId, ChannelType, Context, GuildId, UserId};
-use crate::{auto_join, llm, tts, lang};
 use crate::error::BotError;
+use crate::{auto_join, lang, llm, tts};
+use rand::Rng;
+use serenity::all::{ChannelId, ChannelType, Context, GuildId, UserId};
+use sqlx::SqlitePool;
+use std::sync::Arc;
 
 /// Shared state for the voice eavesdrop feature.
 #[derive(Default)]
 pub struct VoiceEavesdropState {
     /// Random timeout in seconds for the next eavesdrop session.
     pub next_eavesdrop_secs: Option<u64>,
-    /// Runtime enable flag (toggled by /enable and /disable). The loop only
-    /// schedules new eavesdrop sessions while this is true. Initialized from
-    /// VOICE_EAVESDROP_ENABLED so the env var still controls the default.
-    pub enabled: bool,
+    /// Voice channels already announced in this process, so the "I'm
+    /// listening" notice is sent once per channel instead of every cycle.
+    announced_channels: std::collections::HashSet<u64>,
 }
 
-/// Global handle to the eavesdrop state so the /enable and /disable slash
-/// commands can flip the runtime flag the background loop reads. Populated
-/// once by start_eavesdrop_loop; commands are a no-op before that.
-static SHARED_STATE: std::sync::OnceLock<Arc<tokio::sync::RwLock<VoiceEavesdropState>>> =
-    std::sync::OnceLock::new();
-
-fn set_shared_state(state: Arc<tokio::sync::RwLock<VoiceEavesdropState>>) {
-    let _ = SHARED_STATE.set(state);
+/// Persist the per-guild eavesdrop toggle (default: VOICE_EAVESDROP_ENABLED).
+pub async fn set_enabled_for_guild(
+    pool: &SqlitePool,
+    guild_id: u64,
+    enable: bool,
+) -> Result<bool, String> {
+    crate::database::set_guild_eavesdrop_setting(pool, guild_id, enable)
+        .await
+        .map_err(|e| format!("eavesdrop setting: {e}"))?;
+    Ok(enable)
 }
 
-/// Enable/disable new eavesdrop sessions at runtime. Returns the new state,
-/// or None if the eavesdrop loop has not started yet.
-pub async fn set_enabled(enable: bool) -> Option<bool> {
-    match SHARED_STATE.get() {
-        Some(state) => {
-            let mut s = state.write().await;
-            s.enabled = enable;
-            // Reset any pending timer so re-enabling schedules a fresh
-            // randomized session instead of firing immediately.
-            if !enable {
-                s.next_eavesdrop_secs = None;
-            }
-            Some(s.enabled)
-        }
-        None => None,
-    }
-}
-
-/// Current runtime eavesdrop state, if the loop has started.
-pub async fn is_enabled() -> Option<bool> {
-    match SHARED_STATE.get() {
-        Some(state) => Some(state.read().await.enabled),
-        None => None,
+/// Effective eavesdrop state for a guild: the persisted override when present,
+/// otherwise the env default.
+pub async fn is_enabled_for_guild(pool: &SqlitePool, guild_id: u64) -> Result<bool, String> {
+    match crate::database::get_guild_eavesdrop_setting(pool, guild_id).await {
+        Ok(Some(enabled)) => Ok(enabled),
+        Ok(None) => Ok(lang::config_enabled()),
+        Err(e) => Err(format!("eavesdrop setting: {e}")),
     }
 }
 
@@ -64,13 +49,22 @@ fn validate_response(text: &str) -> bool {
         return false;
     }
     let lower = text.to_lowercase();
-    if lower.contains("user safety") || lower.contains("safe:") || lower.contains("safety:") ||
-       lower.contains("policy:") || lower.contains("blocked") || lower.contains("explicit") ||
-       lower.contains("content filter") ||
-       lower.contains("{") || lower.contains("```") || lower.contains("label:") ||
-       lower.contains("classification:") || lower.contains("category:") ||
-       lower.starts_with("safe") || lower.starts_with("blocked") ||
-       lower.starts_with("error") {
+    if lower.contains("user safety")
+        || lower.contains("safe:")
+        || lower.contains("safety:")
+        || lower.contains("policy:")
+        || lower.contains("blocked")
+        || lower.contains("explicit")
+        || lower.contains("content filter")
+        || lower.contains("{")
+        || lower.contains("```")
+        || lower.contains("label:")
+        || lower.contains("classification:")
+        || lower.contains("category:")
+        || lower.starts_with("safe")
+        || lower.starts_with("blocked")
+        || lower.starts_with("error")
+    {
         return false;
     }
     true
@@ -86,24 +80,17 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
     // The runtime flag starts as the configured default (VOICE_EAVESDROP_ENABLED)
     // and can be flipped at runtime by the /enable and /disable commands.
     let initial = lang::config_enabled();
-    let state = Arc::new(tokio::sync::RwLock::new(VoiceEavesdropState {
-        enabled: initial,
-        ..Default::default()
-    }));
-    // Share the state with the slash commands via OnceLock so /enable and
-    // /disable can flip the flag the loop reads.
-    set_shared_state(state.clone());
+    let state = Arc::new(tokio::sync::RwLock::new(VoiceEavesdropState::default()));
     let (min_secs, max_secs) = lang::eavesdrop_secs_range();
-    log::info!("voice_eavesdrop: loop starting (min={}s, max={}s, initially {})",
-        min_secs, max_secs,
-        if initial { "enabled" } else { "disabled" });
+    log::info!(
+        "voice_eavesdrop: loop starting (min={}s, max={}s, default {})",
+        min_secs,
+        max_secs,
+        if initial { "enabled" } else { "disabled" }
+    );
 
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-
-        if !state.read().await.enabled {
-            continue;
-        }
 
         // Check if we have an active timer, or schedule a new one
         let should_eavesdrop = {
@@ -141,6 +128,23 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
         let mut target: Option<(GuildId, ChannelId, String)> = None;
 
         for guild_id in guild_ids {
+            // Per-guild toggle, persisted in SQLite with the env default as
+            // fallback. Disabled guilds are never recorded or commented on.
+            match is_enabled_for_guild(&db_pool, guild_id.get()).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    log::warn!("voice_eavesdrop: guild {} toggle error: {}", guild_id, e);
+                    continue;
+                }
+            }
+            let excluded: std::collections::HashSet<u64> =
+                crate::database::list_eavesdrop_excluded_channels(&db_pool, guild_id.get())
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+
             // The CacheRef guard is !Send, so keep it alive only inside this
             // block and drop it before the await below.
             let found: Option<(ChannelId, usize, String)> = {
@@ -154,6 +158,9 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
                 let mut best: Option<(ChannelId, usize, String)> = None;
                 for ch in guild.channels.values() {
                     if !matches!(ch.kind, ChannelType::Voice) {
+                        continue;
+                    }
+                    if excluded.contains(&ch.id.get()) {
                         continue;
                     }
                     let mut human_count = 0;
@@ -170,7 +177,8 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
                         human_count += 1;
                         if username.is_none() {
                             username = Some(
-                                ctx.cache.user(vs.user_id)
+                                ctx.cache
+                                    .user(vs.user_id)
                                     .map(|u| u.name.clone())
                                     .unwrap_or_else(|| vs.user_id.to_string()),
                             );
@@ -193,8 +201,12 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
                 continue;
             };
 
-            log::info!("voice_eavesdrop: found channel {} in guild {} with {} human(s)",
-                channel_id, guild_id, human_count);
+            log::info!(
+                "voice_eavesdrop: found channel {} in guild {} with {} human(s)",
+                channel_id,
+                guild_id,
+                human_count
+            );
 
             {
                 let mut state = state.write().await;
@@ -209,7 +221,11 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
         }
 
         if let Some((guild_id, channel_id, username)) = target {
-            log::info!("voice_eavesdrop: eavesdropping on user {} in guild {}", username, guild_id);
+            log::info!(
+                "voice_eavesdrop: eavesdropping on user {} in guild {}",
+                username,
+                guild_id
+            );
 
             // ── Voice receive: record what people are saying ──
             // The bot must be in the target channel BEFORE recording — being
@@ -224,6 +240,23 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
                 continue;
             }
 
+            // Transparency: announce once per channel that the bot may listen
+            // and comment, so users know about it and admins can exclude it.
+            let should_announce = {
+                let mut st = state.write().await;
+                st.announced_channels.insert(channel_id.get())
+            };
+            if should_announce {
+                let announcement = lang::Lang::new().eavesdrop_announcement;
+                if let Err(e) = channel_id.say(&ctx, announcement).await {
+                    log::warn!(
+                        "voice_eavesdrop: failed to announce in channel {}: {}",
+                        channel_id,
+                        e
+                    );
+                }
+            }
+
             // Record a snippet of speech from everyone in the channel (the
             // most-talkative user is picked below). Songbird only delivers
             // remote voice, so the bot's own playback never leaks in.
@@ -232,7 +265,10 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
                 continue;
             };
             let Some(handler_lock) = manager.get(guild_id) else {
-                log::warn!("voice_eavesdrop: bot not connected in guild {}, skipping cycle", guild_id);
+                log::warn!(
+                    "voice_eavesdrop: bot not connected in guild {}, skipping cycle",
+                    guild_id
+                );
                 continue;
             };
             let recording = crate::voice_capture::record_user_speech(
@@ -271,11 +307,18 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
                         match tts::transcribe_audio(&audio_b64).await {
                             Ok(t) if !t.trim().is_empty() => {
                                 let preview: String = t.chars().take(120).collect();
-                                log::info!("voice_eavesdrop: transcript from {}: {:?}", recorded_username, preview);
+                                log::info!(
+                                    "voice_eavesdrop: transcript from {}: {:?}",
+                                    recorded_username,
+                                    preview
+                                );
                                 transcript = t;
                             }
                             Ok(_) => {
-                                log::info!("voice_eavesdrop: STT returned no intelligible speech for {}", recorded_username);
+                                log::info!(
+                                    "voice_eavesdrop: STT returned no intelligible speech for {}",
+                                    recorded_username
+                                );
                             }
                             Err(e) => {
                                 log::warn!("voice_eavesdrop: STT failed (continuing without transcript): {}", e);
@@ -303,7 +346,14 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
             // Generate eavesdrop response via LLM — the transcript (when we
             // got one) is quoted in the prompt so the roast reacts to what
             // the user actually said.
-            let response = match llm::eavesdrop_response(&recorded_username, &transcript, &db_sentences, &lang_code).await {
+            let response = match llm::eavesdrop_response(
+                &recorded_username,
+                &transcript,
+                &db_sentences,
+                &lang_code,
+            )
+            .await
+            {
                 Ok(c) => c,
                 Err(e) => {
                     log::warn!("voice_eavesdrop: LLM error: {}", e);
@@ -319,24 +369,31 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
             // Char-based truncation — a byte slice could land mid-multibyte
             // character (Italian accents) and panic.
             let preview: String = response.chars().take(100).collect();
-            log::info!("voice_eavesdrop: LLM response ({} chars): {}", response.len(), preview);
+            log::info!(
+                "voice_eavesdrop: LLM response ({} chars): {}",
+                response.len(),
+                preview
+            );
 
             // Generate TTS and play using songbird::get() pattern
             // Random effect per eavesdrop comment: the bot never comments the
             // same way twice. Applied on-the-fly from the plain cache.
             let effect = crate::audio_effects::random_effect();
-            let tts_result = match tts::get_or_generate_tts_with_effect(&response, "Google", effect).await {
-                Ok(r) => r,
-                Err(e) => {
-                    log::warn!("voice_eavesdrop: TTS generation error: {}", e);
-                    continue;
-                }
-            };
+            let tts_result =
+                match tts::get_or_generate_tts_with_effect(&response, "Google", effect).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        log::warn!("voice_eavesdrop: TTS generation error: {}", e);
+                        continue;
+                    }
+                };
 
             // The bot was already moved to the target channel before the
             // recording phase above — playback goes to the same channel.
             // Play audio using songbird's get() pattern like auto_join does
-            if let Err(e) = play_eavesdrop_audio(&ctx, &volume, guild_id, tts_result.file_path).await {
+            if let Err(e) =
+                play_eavesdrop_audio(&ctx, &volume, guild_id, tts_result.file_path).await
+            {
                 log::warn!("voice_eavesdrop: playback failed: {}", e);
             } else {
                 log::info!("voice_eavesdrop: playback started in guild {}", guild_id);
@@ -353,21 +410,31 @@ async fn play_eavesdrop_audio(
 ) -> Result<(), BotError> {
     let manager = match songbird::get(ctx).await {
         Some(m) => m,
-        None => return Err(BotError::VoiceConnection("Songbird not initialized".to_string())),
+        None => {
+            return Err(BotError::VoiceConnection(
+                "Songbird not initialized".to_string(),
+            ))
+        }
     };
 
     // Rebuild a stale-but-present session before speaking into it. Eavesdrop
     // can fire hours after the bot last played, which is exactly when
     // songbird's voice websocket tends to be dead while still "connected".
-    if let Some(bot_channel) = manager.get(guild_id).and_then(|h| {
-        h.try_lock().ok().and_then(|g| g.current_channel())
-    }).map(|c| ChannelId::new(c.0.get())) {
+    if let Some(bot_channel) = manager
+        .get(guild_id)
+        .and_then(|h| h.try_lock().ok().and_then(|g| g.current_channel()))
+        .map(|c| ChannelId::new(c.0.get()))
+    {
         crate::refresh_voice_if_stale(&manager, guild_id, bot_channel).await;
     }
 
     let handler_lock = match manager.get(guild_id) {
         Some(h) => h,
-        None => return Err(BotError::VoiceConnection("Bot not in voice channel".to_string())),
+        None => {
+            return Err(BotError::VoiceConnection(
+                "Bot not in voice channel".to_string(),
+            ))
+        }
     };
 
     let mut handler = handler_lock.lock().await;
@@ -378,7 +445,13 @@ async fn play_eavesdrop_audio(
     // the guild's volume.
     let track = crate::play_with_volume(ctx, &mut handler, source.into(), volume, guild_id).await;
     crate::attach_temp_cleanup(&track, &path_for_cleanup);
-    crate::register_track_meta(&track, "Ascolto casuale", "Google");
+    crate::register_track_meta_with_path(
+        &track,
+        "Ascolto casuale",
+        "Google",
+        &path_for_cleanup,
+        guild_id,
+    );
 
     Ok(())
 }
