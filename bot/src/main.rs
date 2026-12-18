@@ -494,82 +494,193 @@ pub async fn refresh_voice_if_stale(
     }
 }
 
+/// Outcome of the channel-selection logic before connecting the bot.
+///
+/// Pure decision function (see [`decide_voice_connect`]) so the policy can be
+/// unit-tested without a live Discord/Songbird session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceConnectDecision {
+    /// The bot is already in the requested channel.
+    AlreadyInTarget,
+    /// The bot is in a different channel but the invoking member is there:
+    /// keep the bot where it is and play in that channel.
+    KeepCurrent,
+    /// The bot is playing in another channel and the invoking member is not
+    /// in it: never interrupt/steal playback, report busy instead.
+    Busy,
+    /// Join the requested channel (leaving the current one if needed).
+    Connect,
+}
+
+fn decide_voice_connect(
+    bot_channel: Option<u64>,
+    target_channel: u64,
+    is_playing: bool,
+    member_in_bot_channel: bool,
+) -> VoiceConnectDecision {
+    match bot_channel {
+        Some(current) if current == target_channel => VoiceConnectDecision::AlreadyInTarget,
+        Some(_) if member_in_bot_channel => VoiceConnectDecision::KeepCurrent,
+        Some(_) if is_playing => VoiceConnectDecision::Busy,
+        _ => VoiceConnectDecision::Connect,
+    }
+}
+
+/// Typed error returned by [`connect_bot_by_voice_client`].
+#[derive(Debug)]
+enum VoiceConnectError {
+    /// The bot is playing in another voice channel: the command must not
+    /// interrupt that playback nor play in the wrong channel.
+    BotBusy(String),
+    /// Any other connection/setup error, already formatted for display.
+    Failed(String),
+}
+
+impl VoiceConnectError {
+    fn message(&self) -> &str {
+        match self {
+            Self::BotBusy(msg) | Self::Failed(msg) => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for VoiceConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for VoiceConnectError {}
+
 async fn connect_bot_by_voice_client(
     ctx: Context<'_>,
     channel_id: serenity::ChannelId,
     member_id: serenity::UserId,
-) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().unwrap();
+) -> Result<(), VoiceConnectError> {
+    let guild_id = ctx
+        .guild_id()
+        .ok_or_else(|| VoiceConnectError::Failed(ctx.data().lang.guild_not_found.clone()))?;
     let manager = songbird::get(ctx.serenity_context()).await
-        .ok_or("Songbird not registered")?;
+        .ok_or_else(|| VoiceConnectError::Failed("Songbird not registered".to_string()))?;
 
     // Check if the bot has speak permission in the target channel (like Python's connect_bot_by_voice_client)
-    let channel = channel_id.to_channel(ctx.http()).await?;
+    let channel = channel_id
+        .to_channel(ctx.http())
+        .await
+        .map_err(|e| VoiceConnectError::Failed(e.to_string()))?;
     if let serenity::Channel::Guild(guild_channel) = channel {
         #[allow(deprecated)]
-        let perms = guild_channel.permissions_for_user(ctx.cache(), ctx.cache().current_user().id)?;
+        let perms = guild_channel
+            .permissions_for_user(ctx.cache(), ctx.cache().current_user().id)
+            .map_err(|e| VoiceConnectError::Failed(e.to_string()))?;
         if !perms.speak() {
             log::warn!("connect_bot_by_voice_client: bot lacks speak permission in channel {}", channel_id);
-            return Err(ctx.data().lang.disagio.as_str().into());
+            return Err(VoiceConnectError::Failed(ctx.data().lang.disagio.clone()));
         }
     }
 
     // Smart channel switching (ports Python's connect_bot_by_voice_client logic):
     // 1. If bot is already in the target channel, stay put
-    // 2. If bot is in a different channel and is NOT playing, check if the invoking
-    //    member is already in the bot's current channel — if so, keep the bot there
-    //    instead of switching (so the bot doesn't abandon users mid-conversation)
-    // 3. Only switch channels when the member is NOT in the bot's current channel
+    // 2. If the invoking member is already in the bot's current channel, keep
+    //    the bot there instead of switching (so it doesn't abandon users)
+    // 3. If the bot is playing in another channel and the member is not there,
+    //    return a typed Busy error instead of interrupting/wrong-channel audio
+    // 4. Otherwise leave the current channel and join the target one
     if let Some(handler_lock) = manager.get(guild_id) {
-        let handler = handler_lock.lock().await;
-        if let Some(current_channel) = handler.current_channel() {
-            // Bot is already in the target channel. It may still be a zombie
-            // session (dead voice websocket), so recycle it if stale before
-            // deciding that there is nothing to do.
-            if current_channel.0.get() == channel_id.get() {
-                drop(handler);
-                if refresh_voice_if_stale(&manager, guild_id, channel_id).await {
+        let (bot_channel, is_playing) = {
+            let handler = handler_lock.lock().await;
+            (
+                handler.current_channel().map(|c| c.0.get()),
+                handler.queue().current().is_some(),
+            )
+        };
+
+        if let Some(bot_channel) = bot_channel {
+            let member_in_bot_channel = if bot_channel == channel_id.get() {
+                true
+            } else {
+                let bot_channel_id = serenity::ChannelId::new(bot_channel);
+                match bot_channel_id.to_channel(ctx.http()).await {
+                    Ok(serenity::Channel::Guild(bot_guild_channel)) => bot_guild_channel
+                        .members(ctx.cache())
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|m| m.user.id == member_id),
+                    _ => false,
+                }
+            };
+
+            match decide_voice_connect(Some(bot_channel), channel_id.get(), is_playing, member_in_bot_channel) {
+                VoiceConnectDecision::AlreadyInTarget => {
+                    // Bot is already in the target channel. It may still be a zombie
+                    // session (dead voice websocket), so recycle it if stale before
+                    // deciding that there is nothing to do.
+                    if refresh_voice_if_stale(&manager, guild_id, channel_id).await {
+                        return Ok(());
+                    }
+                    log::info!("connect_bot_by_voice_client: bot already in channel {}", channel_id);
                     return Ok(());
                 }
-                log::info!("connect_bot_by_voice_client: bot already in channel {}", channel_id);
-                return Ok(());
-            }
-
-            // Bot is in a different channel — check if it's currently playing
-            let is_playing = handler.queue().current().is_some();
-            if is_playing {
-                // Bot is playing audio — don't interrupt, keep the bot in its current channel
-                log::info!("connect_bot_by_voice_client: bot is playing, keeping current channel {:?}", current_channel);
-                return Ok(());
-            }
-
-            // Bot is not playing — check if the invoking member is in the bot's current channel
-            // If so, keep the bot there instead of switching (Python's smart behavior)
-            let bot_channel_id = serenity::ChannelId::new(current_channel.0.get());
-            if let Ok(serenity::Channel::Guild(bot_guild_channel)) = bot_channel_id.to_channel(ctx.http()).await {
-                let members = bot_guild_channel.members(ctx.cache()).unwrap_or_default();
-                if members.iter().any(|m| m.user.id == member_id) {
-                    log::info!("connect_bot_by_voice_client: member {} is in bot's current channel {}, keeping bot there", member_id, bot_channel_id);
+                VoiceConnectDecision::KeepCurrent => {
+                    log::info!(
+                        "connect_bot_by_voice_client: member {} is in bot's current channel {}, keeping bot there",
+                        member_id, bot_channel
+                    );
                     return Ok(());
+                }
+                VoiceConnectDecision::Busy => {
+                    log::info!(
+                        "connect_bot_by_voice_client: bot is playing in channel {} (requested {}), refusing to interrupt",
+                        bot_channel, channel_id
+                    );
+                    return Err(VoiceConnectError::BotBusy(ctx.data().lang.bot_busy_other_channel.clone()));
+                }
+                VoiceConnectDecision::Connect => {
+                    log::info!("connect_bot_by_voice_client: leaving current channel to join {}", channel_id);
+                    {
+                        let mut handler = handler_lock.lock().await;
+                        let _ = handler.leave().await;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
             }
         }
-        drop(handler);
-
-        // Bot is in a different channel and member is not there — switch
-        log::info!("connect_bot_by_voice_client: leaving current channel to join {}", channel_id);
-        let mut handler = handler_lock.lock().await;
-        let _ = handler.leave().await;
-        drop(handler);
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 
     log::info!("connect_bot_by_voice_client: joining channel {}", channel_id);
-    let _handler_lock = manager.join(guild_id, channel_id).await?;
+    let _handler_lock = manager
+        .join(guild_id, channel_id)
+        .await
+        .map_err(|e| VoiceConnectError::Failed(e.to_string()))?;
     voice_health::note_join(guild_id.get());
     // Wait for connection to establish
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     Ok(())
+}
+
+/// Connect for a playback command (speak/random/ask/translate/joke): on error
+/// (including Busy in another channel) sends a localized reply and returns
+/// `false` so the caller can stop before generating/playing anything.
+async fn connect_for_playback(
+    ctx: Context<'_>,
+    channel_id: serenity::ChannelId,
+) -> Result<bool, Error> {
+    match connect_bot_by_voice_client(ctx, channel_id, ctx.author().id).await {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            log::warn!(
+                "connect_for_playback: cannot connect for user {} in channel {}: {}",
+                ctx.author().id, channel_id, e
+            );
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(e.to_string())
+                    .ephemeral(true),
+            )
+            .await?;
+            Ok(false)
+        }
+    }
 }
 
 async fn voice_autocomplete(
@@ -713,7 +824,11 @@ async fn join(ctx: Context<'_>) -> Result<(), Error> {
         }
         Err(e) => {
             log::error!("Failed to join voice channel: {:?}", e);
-            ctx.send(poise::CreateReply::default().content(&ctx.data().lang.join_error).ephemeral(true)).await?;
+            let msg = match &e {
+                VoiceConnectError::BotBusy(m) => m.clone(),
+                VoiceConnectError::Failed(_) => ctx.data().lang.join_error.clone(),
+            };
+            ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await?;
         }
     }
     Ok(())
@@ -800,7 +915,9 @@ async fn speak(
         log::info!("[GUILDID : {}] speak - text: {}, voice: {}, effect: {}", guild.id, text, actual_voice, actual_effect);
         guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id).ok_or(ctx.data().lang.must_be_in_voice.as_str())?
     };
-    connect_bot_by_voice_client(ctx, channel_id, ctx.author().id).await?;
+    if !connect_for_playback(ctx, channel_id).await? {
+        return Ok(());
+    }
     let queue_msg = get_queue_message(&ctx.data().lang).await;
     let initial_msg = ctx.data().lang.generating_audio.replacen("{}", &text, 1).replacen("{}", &queue_msg, 1);
     let reply = ctx.send(poise::CreateReply::default().content(initial_msg).ephemeral(true)).await?;
@@ -942,7 +1059,9 @@ async fn random(
         log::info!("[GUILDID : {}] random - voice: {}, text: {:?}", guild.id, actual_voice, text);
         guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id).ok_or(ctx.data().lang.must_be_in_voice.as_str())?
     };
-    connect_bot_by_voice_client(ctx, channel_id, ctx.author().id).await?;
+    if !connect_for_playback(ctx, channel_id).await? {
+        return Ok(());
+    }
 
     // When no voice is explicitly specified and SAVE_MP3_ON_DISK is true,
     // try to pick a random MP3 directly from the audios/ folder
@@ -1215,7 +1334,9 @@ async fn ask(
         let guild = ctx.guild().ok_or(ctx.data().lang.guild_not_found.as_str())?;
         guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id).ok_or(ctx.data().lang.must_be_in_voice.as_str())?
     };
-    connect_bot_by_voice_client(ctx, channel_id, ctx.author().id).await?;
+    if !connect_for_playback(ctx, channel_id).await? {
+        return Ok(());
+    }
 
     // Get the bot's current effective name for the LLM system prompt
     // (guild nickname, then global name, then username — never hardcoded).
@@ -1425,7 +1546,9 @@ async fn translate(
         let guild = ctx.guild().ok_or(ctx.data().lang.guild_not_found.as_str())?;
         guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id).ok_or(ctx.data().lang.must_be_in_voice.as_str())?
     };
-    connect_bot_by_voice_client(ctx, channel_id, ctx.author().id).await?;
+    if !connect_for_playback(ctx, channel_id).await? {
+        return Ok(());
+    }
 
     let queue_msg = get_queue_message(&ctx.data().lang).await;
     let initial_msg = ctx.data().lang.translating
@@ -1570,7 +1693,9 @@ async fn joke(
         let guild = ctx.guild().ok_or(ctx.data().lang.guild_not_found.as_str())?;
         guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id).ok_or(ctx.data().lang.must_be_in_voice.as_str())?
     };
-    connect_bot_by_voice_client(ctx, channel_id, ctx.author().id).await?;
+    if !connect_for_playback(ctx, channel_id).await? {
+        return Ok(());
+    }
 
     let reply = ctx.send(poise::CreateReply::default().content(&ctx.data().lang.processing).ephemeral(true)).await?;
 
@@ -2364,8 +2489,13 @@ async fn audio(
         guild.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id).ok_or(ctx.data().lang.must_be_in_voice.as_str())?
     };
 
-    // Smart voice connection: don't interrupt playback if bot is already playing
-    connect_bot_by_voice_client(ctx, channel_id, ctx.author().id).await?;
+    // Smart voice connection: never interrupt playback in another channel and
+    // never play in the wrong channel — report Busy instead.
+    if let Err(e) = connect_bot_by_voice_client(ctx, channel_id, ctx.author().id).await {
+        log::warn!("[GUILDID : {}] audio - voice connect failed: {}", guild_id, e);
+        reply.edit(ctx, poise::CreateReply::default().content(e.to_string()).ephemeral(true)).await?;
+        return Ok(());
+    }
 
     let manager = match songbird::get(ctx.serenity_context()).await {
         Some(m) => m,
@@ -4412,7 +4542,11 @@ async fn play_url(
 
     if let Err(e) = connect_bot_by_voice_client(ctx, voice_channel, ctx.author().id).await {
         log::error!("[GUILDID : {}] play - voice connect failed: {:?}", guild_id, e);
-        reply.edit(ctx, poise::CreateReply::default().content(&language.bot_not_ready).ephemeral(true)).await?;
+        let msg = match e {
+            VoiceConnectError::BotBusy(m) => m,
+            VoiceConnectError::Failed(_) => language.bot_not_ready.clone(),
+        };
+        reply.edit(ctx, poise::CreateReply::default().content(msg).ephemeral(true)).await?;
         return Ok(());
     }
     let manager = match songbird::get(ctx.serenity_context()).await {
@@ -5736,5 +5870,23 @@ mod tests {
     fn clip_label_truncates_with_ellipsis() {
         assert_eq!(clip_label("hello", 10), "hello");
         assert_eq!(clip_label("hello world", 6), "hello…");
+    }
+
+    #[test]
+    fn voice_connect_decision_matrix() {
+        use VoiceConnectDecision::*;
+        // Disconnected: connect to the target channel regardless of playback flag.
+        assert_eq!(decide_voice_connect(None, 2, false, false), Connect);
+        assert_eq!(decide_voice_connect(None, 2, true, false), Connect);
+        // Already in the requested channel: nothing to do.
+        assert_eq!(decide_voice_connect(Some(2), 2, false, false), AlreadyInTarget);
+        assert_eq!(decide_voice_connect(Some(2), 2, true, false), AlreadyInTarget);
+        // Member is in the bot's current channel: keep the bot there, even while playing.
+        assert_eq!(decide_voice_connect(Some(1), 2, false, true), KeepCurrent);
+        assert_eq!(decide_voice_connect(Some(1), 2, true, true), KeepCurrent);
+        // Member in another channel and bot idle: switch.
+        assert_eq!(decide_voice_connect(Some(1), 2, false, false), Connect);
+        // Member in another channel and bot playing: busy, never interrupt.
+        assert_eq!(decide_voice_connect(Some(1), 2, true, false), Busy);
     }
 }
