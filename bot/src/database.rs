@@ -19,6 +19,22 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // Per-guild bot access allowlist managed by /allow and /deny.
+    // Access is denied by default; users need either a direct user grant or
+    // a grant on one of their roles (or to be a server admin/owner).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS discord_bot_access (
+            guild_id TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            target_type TEXT NOT NULL,
+            added_by TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (guild_id, target_id)
+        )"
+    )
+    .execute(pool)
+    .await?;
+
     // Migrate legacy Python bot tables that only had id + sentence columns.
     // SQLite doesn't support ADD COLUMN IF NOT EXISTS, so we check
     // PRAGMA table_info and add columns conditionally.
@@ -378,6 +394,74 @@ async fn update_existing_database(pool: &SqlitePool) -> Result<(), sqlx::Error> 
     log::info!("Database statistics: {}", stats);
 
     Ok(())
+}
+
+/// Add a user or role to the per-guild bot access allowlist.
+/// Returns true if a new grant was inserted, false if it already existed.
+pub async fn allow_bot_target(
+    pool: &SqlitePool,
+    guild_id: u64,
+    target_id: u64,
+    target_type: &str,
+    added_by: u64,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "INSERT OR IGNORE INTO discord_bot_access (guild_id, target_id, target_type, added_by)
+         VALUES (?, ?, ?, ?)"
+    )
+    .bind(guild_id.to_string())
+    .bind(target_id.to_string())
+    .bind(target_type)
+    .bind(added_by.to_string())
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Remove a user or role from the per-guild bot access allowlist.
+/// Returns true if a grant was removed, false if none existed.
+pub async fn deny_bot_target(
+    pool: &SqlitePool,
+    guild_id: u64,
+    target_id: u64,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "DELETE FROM discord_bot_access WHERE guild_id = ? AND target_id = ?"
+    )
+    .bind(guild_id.to_string())
+    .bind(target_id.to_string())
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Check whether a user is allowed to use the bot in a guild, through either
+/// a direct user grant or one of their role grants.
+pub async fn is_bot_user_allowed(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+    role_ids: &[u64],
+) -> Result<bool, sqlx::Error> {
+    let grants: Vec<(String, String)> = sqlx::query_as(
+        "SELECT target_type, target_id FROM discord_bot_access WHERE guild_id = ?"
+    )
+    .bind(guild_id.to_string())
+    .fetch_all(pool)
+    .await?;
+
+    let user_str = user_id.to_string();
+    let role_strs: std::collections::HashSet<String> =
+        role_ids.iter().map(|id| id.to_string()).collect();
+
+    for (target_type, target_id) in grants {
+        match target_type.as_str() {
+            "user" if target_id == user_str => return Ok(true),
+            "role" if role_strs.contains(&target_id) => return Ok(true),
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 /// Get comprehensive database statistics

@@ -134,6 +134,8 @@ pub struct Data {
     /// Active /soundboard sessions keyed by a short session id, so the
     /// pagination/play component buttons can resolve the stored search results.
     pub soundboard_sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, soundboard::SoundboardSession>>>,
+    /// Channel where every bot command invocation is logged. Config: COMMAND_LOG_CHANNEL_ID.
+    pub command_log_channel_id: Option<serenity::ChannelId>,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -3374,6 +3376,323 @@ async fn disconnect_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<
     Ok(())
 }
 
+/// A user or role selected through a Discord mentionable slash option.
+#[derive(Debug, Clone)]
+enum AccessTarget {
+    Member { id: serenity::UserId, name: String },
+    Group { id: serenity::RoleId, name: String },
+}
+
+impl AccessTarget {
+    fn target_type(&self) -> &'static str {
+        match self {
+            Self::Member { .. } => "user",
+            Self::Group { .. } => "role",
+        }
+    }
+
+    fn id(&self) -> u64 {
+        match self {
+            Self::Member { id, .. } => id.get(),
+            Self::Group { id, .. } => id.get(),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Member { id, name } => format!("@{} (utente, ID: {})", name, id),
+            Self::Group { id, name } => format!("@{} (ruolo, ID: {})", name, id),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl poise::SlashArgument for AccessTarget {
+    async fn extract(
+        ctx: &serenity::Context,
+        interaction: &serenity::CommandInteraction,
+        value: &serenity::ResolvedValue<'_>,
+    ) -> Result<Self, poise::SlashArgError> {
+        match value {
+            serenity::ResolvedValue::User(user, _) => Ok(Self::Member {
+                id: user.id,
+                name: user.name.clone(),
+            }),
+            serenity::ResolvedValue::Role(role) => Ok(Self::Group {
+                id: role.id,
+                name: role.name.clone(),
+            }),
+            serenity::ResolvedValue::Unresolved(serenity::Unresolved::Mentionable(id)) => {
+                if let Some(guild_id) = interaction.guild_id {
+                    if let Some(guild) = ctx.cache.guild(guild_id) {
+                        let raw = id.get();
+                        if let Some(member) = guild.members.get(&serenity::UserId::new(raw)) {
+                            return Ok(Self::Member {
+                                id: member.user.id,
+                                name: member.user.name.clone(),
+                            });
+                        }
+                        if let Some(role) = guild.roles.get(&serenity::RoleId::new(raw)) {
+                            return Ok(Self::Group {
+                                id: role.id,
+                                name: role.name.clone(),
+                            });
+                        }
+                    }
+                }
+                Err(poise::SlashArgError::new_command_structure_mismatch(
+                    "utente o ruolo non trovato nel server",
+                ))
+            }
+            _ => Err(poise::SlashArgError::new_command_structure_mismatch(
+                "atteso un utente o un ruolo",
+            )),
+        }
+    }
+
+    fn create(builder: serenity::CreateCommandOption) -> serenity::CreateCommandOption {
+        builder.kind(serenity::CommandOptionType::Mentionable)
+    }
+}
+
+/// Format slash command options into a readable log string.
+fn format_resolved_options(options: &[serenity::ResolvedOption<'_>]) -> String {
+    options
+        .iter()
+        .map(|option| {
+            let value = match &option.value {
+                serenity::ResolvedValue::String(text) => format!("{:?}", text),
+                serenity::ResolvedValue::Integer(value) => value.to_string(),
+                serenity::ResolvedValue::Number(value) => value.to_string(),
+                serenity::ResolvedValue::Boolean(value) => value.to_string(),
+                serenity::ResolvedValue::User(user, _) => format!("@{} (ID: {})", user.name, user.id),
+                serenity::ResolvedValue::Role(role) => format!("@{} (ID: {})", role.name, role.id),
+                serenity::ResolvedValue::Channel(channel) => match &channel.name {
+                    Some(name) => format!("#{} (ID: {})", name, channel.id),
+                    None => format!("#{}", channel.id),
+                },
+                serenity::ResolvedValue::Attachment(attachment) => attachment.filename.clone(),
+                serenity::ResolvedValue::SubCommand(options)
+                | serenity::ResolvedValue::SubCommandGroup(options) => {
+                    format!("[{}]", format_resolved_options(options))
+                }
+                _ => "?".to_string(),
+            };
+            format!("{}={}", option.name, value)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Log every command invocation to the configured audit channel.
+fn log_command_usage(ctx: Context<'_>) {
+    let Some(log_channel_id) = ctx.data().command_log_channel_id else {
+        return;
+    };
+
+    let (command_name, arguments, target) = match ctx {
+        Context::Application(app) => {
+            if app.interaction_type != poise::CommandInteractionType::Command {
+                return;
+            }
+            let interaction = app.interaction;
+            let name = interaction.data.name.clone();
+            let arguments = format_resolved_options(&interaction.data.options());
+            let target = match interaction.data.target() {
+                Some(serenity::ResolvedTarget::User(user, _)) => format!(
+                    "\n🎯 **Target**: {} (ID: {})",
+                    user.global_name.as_deref().unwrap_or(&user.name),
+                    user.id
+                ),
+                Some(serenity::ResolvedTarget::Message(message)) => format!(
+                    "\n🎯 **Target message**: {} (ID: {})",
+                    message.author.name, message.id
+                ),
+                _ => String::new(),
+            };
+            (name, arguments, target)
+        }
+        Context::Prefix(prefix) => (prefix.command.name.clone(), String::new(), String::new()),
+    };
+
+    let author = ctx.author();
+    let author_name = author.global_name.as_deref().unwrap_or(&author.name);
+    let guild = ctx
+        .guild_id()
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "DM".to_string());
+    let channel_label = match ctx {
+        Context::Application(app) => match app
+            .interaction
+            .channel
+            .as_ref()
+            .and_then(|channel| channel.name.as_deref())
+        {
+            Some(name) => format!("#{} (ID: {})", name, ctx.channel_id()),
+            None => format!("ID: {}", ctx.channel_id()),
+        },
+        Context::Prefix(_) => format!("ID: {}", ctx.channel_id()),
+    };
+    let args_line = if arguments.is_empty() {
+        String::new()
+    } else {
+        format!("\n⚙️ **Argomenti**: {}", arguments)
+    };
+    let mut text = format!(
+        "📝 **Comando**: `{}`\n👤 **Utente**: {} (ID: {})\n🏰 **Guild**: {}\n💬 **Canale**: {}{}{}",
+        command_name, author_name, author.id, guild, channel_label, args_line, target
+    );
+    if text.chars().count() > 1900 {
+        text = text.chars().take(1900).collect::<String>() + "…";
+    }
+
+    let http = ctx.serenity_context().http.clone();
+    tokio::spawn(async move {
+        if let Err(e) = log_channel_id.say(&http, text).await {
+            log::warn!("command log: failed to send log to channel {}: {}", log_channel_id, e);
+        }
+    });
+}
+
+/// Whether the invoking user is the server owner, an administrator, or the
+/// configured bot admin. This bypasses the allowlist and can use /allow /deny.
+async fn is_server_admin(ctx: Context<'_>, guild_id: serenity::GuildId) -> bool {
+    let author_id = ctx.author().id.get();
+    if env::var("ADMIN_ID")
+        .ok()
+        .and_then(|id| id.parse::<u64>().ok())
+        == Some(author_id)
+    {
+        return true;
+    }
+    if let Some(guild) = ctx.cache().guild(guild_id) {
+        if guild.owner_id.get() == author_id {
+            return true;
+        }
+    }
+    if let Some(member) = ctx.author_member().await {
+        if member.permissions.is_some_and(|permissions| permissions.administrator()) {
+            return true;
+        }
+        let member_roles: std::collections::HashSet<serenity::RoleId> =
+            member.roles.iter().copied().collect();
+        if let Some(guild) = ctx.cache().guild(guild_id) {
+            if guild
+                .roles
+                .values()
+                .any(|role| member_roles.contains(&role.id) && role.permissions.administrator())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Global poise command check: logs the invocation and enforces the per-guild
+/// allowlist managed through /allow and /deny.
+async fn command_check(ctx: Context<'_>) -> Result<bool, Error> {
+    log_command_usage(ctx);
+
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(false);
+    };
+    let command_name = ctx.command().name.as_str();
+    if command_name == "allow" || command_name == "deny" {
+        return Ok(true);
+    }
+    if is_server_admin(ctx, guild_id).await {
+        return Ok(true);
+    }
+
+    let role_ids: Vec<u64> = ctx
+        .author_member()
+        .await
+        .map(|member| member.roles.iter().map(|role| role.get()).collect())
+        .unwrap_or_default();
+    let allowed = database::is_bot_user_allowed(
+        &ctx.data().db_pool,
+        guild_id.get(),
+        ctx.author().id.get(),
+        &role_ids,
+    )
+    .await?;
+    Ok(allowed)
+}
+
+async fn manage_bot_access(
+    ctx: Context<'_>,
+    target: AccessTarget,
+    grant: bool,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+    if !is_server_admin(ctx, guild_id).await {
+        ctx.send(poise::CreateReply::default().content(&lang.access_admin_only).ephemeral(true)).await?;
+        return Ok(());
+    }
+
+    let action = if grant { "allow" } else { "deny" };
+    log::info!(
+        "[GUILDID : {}] {} command invoked by user {} on {} (ID: {}, type: {})",
+        guild_id, action, ctx.author().id, target.describe(), target.id(), target.target_type()
+    );
+
+    let result = if grant {
+        database::allow_bot_target(
+            &ctx.data().db_pool,
+            guild_id.get(),
+            target.id(),
+            target.target_type(),
+            ctx.author().id.get(),
+        )
+        .await
+    } else {
+        database::deny_bot_target(&ctx.data().db_pool, guild_id.get(), target.id()).await
+    };
+
+    let message = match result {
+        Ok(true) => {
+            let template = if grant { &lang.access_allow_added } else { &lang.access_deny_removed };
+            template.replacen("{}", &target.describe(), 1)
+        }
+        Ok(false) => {
+            let template = if grant { &lang.access_allow_exists } else { &lang.access_deny_missing };
+            template.replacen("{}", &target.describe(), 1)
+        }
+        Err(e) => {
+            log::error!(
+                "{}: database error for guild {} target {}: {}",
+                action, guild_id, target.id(), e
+            );
+            lang.access_error.replacen("{}", &e.to_string(), 1)
+        }
+    };
+    ctx.send(poise::CreateReply::default().content(message).ephemeral(true)).await?;
+    Ok(())
+}
+
+/// Allow a user or role to use the bot on this server.
+#[poise::command(slash_command, user_cooldown = 2)]
+async fn allow(
+    ctx: Context<'_>,
+    #[description = "Utente o ruolo da autorizzare"] target: AccessTarget,
+) -> Result<(), Error> {
+    manage_bot_access(ctx, target, true).await
+}
+
+/// Revoke a user's or role's access to the bot on this server.
+#[poise::command(slash_command, user_cooldown = 2)]
+async fn deny(
+    ctx: Context<'_>,
+    #[description = "Utente o ruolo a cui revocare l'accesso"] target: AccessTarget,
+) -> Result<(), Error> {
+    manage_bot_access(ctx, target, false).await
+}
+
 /// Change bot avatar.
 #[poise::command(slash_command, user_cooldown = 5)]
 async fn avatar(
@@ -3564,7 +3883,8 @@ async fn main() {
             // NOTE: clone() is intentionally NOT in this list — it is registered
             // per-guild only (see guild command sync below) so it never shows
             // up in the global command list.
-            commands: vec![join(), leave(), stop(), speak(), random(), ask(), translate(), volume(), audio(), soundboard(), restart(), rename(), avatar(), help(), stats(), joke(), disable(), enable(), createvoice(), myvoices(), deletevoice(), clone(), nickname(), rename_user(), move_user(), move_user_menu(), disconnect_user(), disconnect_user_menu()],
+            commands: vec![join(), leave(), stop(), speak(), random(), ask(), translate(), volume(), audio(), soundboard(), restart(), rename(), avatar(), help(), stats(), joke(), disable(), enable(), createvoice(), myvoices(), deletevoice(), clone(), nickname(), rename_user(), move_user(), move_user_menu(), disconnect_user(), disconnect_user_menu(), allow(), deny()],
+            command_check: Some(|ctx| Box::pin(command_check(ctx))),
             pre_command: |ctx| {
                 Box::pin(async move {
                     let command_name = ctx.command().name.as_str();
@@ -3591,6 +3911,16 @@ async fn main() {
                         let user_id = ctx.author().id.to_string();
                         let random_msg_filled = random_msg.replace("{}", &user_id);
                         let msg = format!("{}\nCooldown: {:.2}s", random_msg_filled, remaining_cooldown.as_secs_f32());
+                        let _ = ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await;
+                    } else if let poise::FrameworkError::CommandCheckFailed { ctx, error, .. } = error {
+                        let msg = match error {
+                            Some(err) => {
+                                log::error!("Command check failed with error: {}", err);
+                                ctx.data().error_tracker.record_incident();
+                                ctx.data().lang.access_error.replacen("{}", &err.to_string(), 1)
+                            }
+                            None => ctx.data().lang.bot_access_denied.clone(),
+                        };
                         let _ = ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await;
                     } else {
                         if let poise::FrameworkError::Command { ctx, error, .. } = error {
@@ -3707,6 +4037,8 @@ async fn main() {
                                         .field("🏷️ /nickname", &lang.help_nickname_desc, false)
                                         .field("↔️ /move", &lang.help_move_desc, false)
                                         .field("🔌 /disconnect", &lang.help_disconnect_desc, false)
+                                        .field("✅ /allow", &lang.help_allow_desc, false)
+                                        .field("⛔ /deny", &lang.help_deny_desc, false)
                                         .field("🖼️ /avatar", &lang.help_avatar_desc, false)
                                         .field("🔇 /disable", &lang.eavesdrop_disabled_desc, false)
                                         .field("🔊 /enable", &lang.eavesdrop_enabled_desc, false),
@@ -3734,6 +4066,8 @@ async fn main() {
                                         .field("🏷️ /nickname", &lang.help_nickname_desc, false)
                                         .field("↔️ /move", &lang.help_move_desc, false)
                                         .field("🔌 /disconnect", &lang.help_disconnect_desc, false)
+                                        .field("✅ /allow", &lang.help_allow_desc, false)
+                                        .field("⛔ /deny", &lang.help_deny_desc, false)
                                         .field("🖼️ /avatar", &lang.help_avatar_desc, false)
                                         .field("🔇 /disable", &lang.eavesdrop_disabled_desc, false)
                                         .field("🔊 /enable", &lang.eavesdrop_enabled_desc, false),
@@ -4170,6 +4504,22 @@ async fn main() {
                 log::info!("Framework setup complete with enhanced error tracking");
                 Logger::info("INIT", "Error tracking system initialized successfully");
 
+                let command_log_channel_id = match env::var("COMMAND_LOG_CHANNEL_ID") {
+                    Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
+                        Ok(id) if id != 0 => Some(serenity::ChannelId::new(id)),
+                        _ => {
+                            log::warn!("Invalid COMMAND_LOG_CHANNEL_ID: {}", raw);
+                            None
+                        }
+                    },
+                    _ => None,
+                };
+                if let Some(channel_id) = command_log_channel_id {
+                    log::info!("Command logging enabled in channel {}", channel_id);
+                } else {
+                    log::warn!("COMMAND_LOG_CHANNEL_ID not set: command logging disabled");
+                }
+
                 Ok(Data {
                     db_pool,
                     lang,
@@ -4183,6 +4533,7 @@ async fn main() {
                     last_welcome: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                     last_goodbye: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                     soundboard_sessions: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                    command_log_channel_id,
                 })
             })
         })
