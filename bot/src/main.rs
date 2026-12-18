@@ -96,9 +96,27 @@ pub fn track_meta(track: &songbird::tracks::TrackHandle) -> Option<TrackMeta> {
         .cloned()
 }
 
-/// Remove a temporary audio file when its track ends (or errors), keeping a
-/// long fallback timer for files that are generated but never played.
+/// Remove a temporary audio file when its track ends (or errors) only if no
+/// active Play button still references it. Keeping the file alive while a Play
+/// token exists lets the replay button work after the first playback; the token
+/// registration schedules the final cleanup when the token expires.
 struct TempFileCleanup(String);
+
+/// Delete a temporary audio file unless an active Play token points at it.
+async fn cleanup_temp_audio_if_unreferenced(path: &str) {
+    if !is_temp_audio_path(path) {
+        return;
+    }
+    if path_has_active_play_token(path) {
+        log::debug!("cleanup: keeping temporary audio {} for active Play token", path);
+        return;
+    }
+    match tokio::fs::remove_file(path).await {
+        Ok(_) => log::debug!("cleanup: removed temporary audio {}", path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log::warn!("cleanup: failed to remove temporary audio {}: {}", path, e),
+    }
+}
 
 #[async_trait::async_trait]
 impl songbird::events::EventHandler for TempFileCleanup {
@@ -106,11 +124,13 @@ impl songbird::events::EventHandler for TempFileCleanup {
         &self,
         _ctx: &songbird::events::EventContext<'_>,
     ) -> Option<songbird::events::Event> {
-        match tokio::fs::remove_file(&self.0).await {
-            Ok(_) => log::debug!("cleanup: removed temporary audio {}", self.0),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => log::warn!("cleanup: failed to remove temporary audio {}: {}", self.0, e),
-        }
+        let path = self.0.clone();
+        tokio::spawn(async move {
+            // Very short clips can end before the command attaches its Play
+            // button token; wait briefly before deciding to delete.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            cleanup_temp_audio_if_unreferenced(&path).await;
+        });
         Some(songbird::events::Event::Cancel)
     }
 }
@@ -3566,26 +3586,65 @@ impl poise::SlashArgument for AccessTarget {
 /// Short-lived tokens mapping component custom_ids to local audio paths.
 /// Keeping paths out of the custom_id avoids leaking server paths and the
 /// Discord 100-character custom_id limit for /audio filenames.
+struct PlayTokenEntry {
+    path: String,
+    created: std::time::Instant,
+}
+
 static PLAY_TOKENS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
+    std::sync::Mutex<std::collections::HashMap<String, PlayTokenEntry>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 const PLAY_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+fn prune_play_tokens(
+    tokens: &mut std::collections::HashMap<String, PlayTokenEntry>,
+    now: std::time::Instant,
+) {
+    tokens.retain(|_, entry| now.duration_since(entry.created) < PLAY_TOKEN_TTL);
+}
+
+fn path_has_active_play_token(path: &str) -> bool {
+    let now = std::time::Instant::now();
+    let mut tokens = PLAY_TOKENS.lock().unwrap();
+    prune_play_tokens(&mut tokens, now);
+    tokens.values().any(|entry| entry.path == path)
+}
+
 fn register_play_token(path: &str) -> String {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let now = std::time::Instant::now();
-    let mut tokens = PLAY_TOKENS.lock().unwrap();
-    tokens.retain(|_, (_, created)| now.duration_since(*created) < PLAY_TOKEN_TTL);
-    tokens.insert(token.clone(), (path.to_string(), now));
+    {
+        let mut tokens = PLAY_TOKENS.lock().unwrap();
+        prune_play_tokens(&mut tokens, now);
+        tokens.insert(
+            token.clone(),
+            PlayTokenEntry {
+                path: path.to_string(),
+                created: now,
+            },
+        );
+    }
+    // Temporary files backing a Play button must outlive track End. Schedule
+    // their deletion for when the token expires; if another token still
+    // references the path by then, that token's own timer will clean it up.
+    if is_temp_audio_path(path) {
+        let path = path.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(PLAY_TOKEN_TTL + std::time::Duration::from_secs(1)).await;
+                cleanup_temp_audio_if_unreferenced(&path).await;
+            });
+        }
+    }
     token
 }
 
 fn resolve_play_token(token: &str) -> Option<String> {
     let now = std::time::Instant::now();
     let mut tokens = PLAY_TOKENS.lock().unwrap();
-    tokens.retain(|_, (_, created)| now.duration_since(*created) < PLAY_TOKEN_TTL);
-    tokens.get(token).map(|(path, _)| path.clone())
+    prune_play_tokens(&mut tokens, now);
+    tokens.get(token).map(|entry| entry.path.clone())
 }
 
 /// Send an audit embed to the configured command log channel, if any.
@@ -5870,6 +5929,59 @@ mod tests {
     fn clip_label_truncates_with_ellipsis() {
         assert_eq!(clip_label("hello", 10), "hello");
         assert_eq!(clip_label("hello world", 6), "hello…");
+    }
+
+    #[tokio::test]
+    async fn play_token_keeps_temp_audio_after_track_end() {
+        let path = format!(
+            "/tmp/discord-llm-bot/test_play_{}.mp3",
+            uuid::Uuid::new_v4().simple()
+        );
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        tokio::fs::write(&path, b"ID3test").await.unwrap();
+        let token = register_play_token(&path);
+
+        // Simulate the cleanup scheduled by TrackEvent::End.
+        cleanup_temp_audio_if_unreferenced(&path).await;
+        assert!(tokio::fs::try_exists(&path).await.unwrap_or(false));
+        assert_eq!(resolve_play_token(&token), Some(path.clone()));
+
+        // Files with no Play token are still removed.
+        let orphan = format!(
+            "/tmp/discord-llm-bot/test_orphan_{}.mp3",
+            uuid::Uuid::new_v4().simple()
+        );
+        tokio::fs::write(&orphan, b"ID3test").await.unwrap();
+        cleanup_temp_audio_if_unreferenced(&orphan).await;
+        assert!(!tokio::fs::try_exists(&orphan).await.unwrap_or(false));
+
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[test]
+    fn play_tokens_prune_expired_entries() {
+        let mut tokens = std::collections::HashMap::new();
+        let created = std::time::Instant::now();
+        let now = created + PLAY_TOKEN_TTL + std::time::Duration::from_secs(1);
+        tokens.insert(
+            "old".to_string(),
+            PlayTokenEntry {
+                path: "old.mp3".to_string(),
+                created,
+            },
+        );
+        tokens.insert(
+            "new".to_string(),
+            PlayTokenEntry {
+                path: "new.mp3".to_string(),
+                created: now,
+            },
+        );
+        prune_play_tokens(&mut tokens, now);
+        assert!(!tokens.contains_key("old"));
+        assert!(tokens.contains_key("new"));
     }
 
     #[test]
