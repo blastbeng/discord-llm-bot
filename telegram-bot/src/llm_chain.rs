@@ -968,7 +968,7 @@ fn ordered(group: &[String]) -> Vec<String> {
     }
     drop(st);
 
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     for tier in tiers.iter_mut() {
         tier.shuffle(&mut rng);
     }

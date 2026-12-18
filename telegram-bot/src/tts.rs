@@ -452,12 +452,12 @@ fn extract_api_error(body: &str) -> String {
 /// failing the command). Only /random resolves "random" through this — every
 /// other command defaults to Google.
 pub async fn pick_random_voice() -> String {
-    use rand::seq::SliceRandom;
+    use rand::seq::IndexedRandom;
     let mut pool: Vec<String> = AVAILABLE_VOICES.iter().map(|v| v.to_string()).collect();
     if let Ok(voices) = list_cloned_voices().await {
         pool.extend(voices.into_iter().map(|v| v.name));
     }
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     pool.choose(&mut rng)
         .cloned()
         .unwrap_or_else(|| "Google".to_string())
