@@ -1,7 +1,7 @@
 # =============================================================================
 # Stage 1: Plan — generate cargo-chef recipe from Cargo.toml
 # =============================================================================
-FROM rust:1.89-slim AS chef
+FROM rust:1.99-slim AS chef
 RUN cargo install cargo-chef --locked
 WORKDIR /app
 
@@ -54,6 +54,7 @@ RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ffmpeg \
     praat \
+    yt-dlp \
     ca-certificates \
     procps \
     && rm -rf /var/lib/apt/lists/*
