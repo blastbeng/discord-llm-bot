@@ -61,12 +61,21 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
   audit:
-    name: cargo audit
+    name: cargo audit (${{ matrix.crate }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: discord-llm-bot
+            dir: bot
+          - crate: telegram-bot
+            dir: telegram-bot
     steps:
       - uses: actions/checkout@v4
       - uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           ignore: RUSTSEC-2024-0436
+          working-directory: ${{ matrix.dir }}
