@@ -3676,7 +3676,12 @@ async fn manage_bot_access(
 }
 
 /// Allow a user or role to use the bot on this server.
-#[poise::command(slash_command, user_cooldown = 2)]
+#[poise::command(
+    slash_command,
+    user_cooldown = 2,
+    default_member_permissions = "ADMINISTRATOR",
+    required_permissions = "ADMINISTRATOR"
+)]
 async fn allow(
     ctx: Context<'_>,
     #[description = "Utente o ruolo da autorizzare"] target: AccessTarget,
@@ -3685,7 +3690,12 @@ async fn allow(
 }
 
 /// Revoke a user's or role's access to the bot on this server.
-#[poise::command(slash_command, user_cooldown = 2)]
+#[poise::command(
+    slash_command,
+    user_cooldown = 2,
+    default_member_permissions = "ADMINISTRATOR",
+    required_permissions = "ADMINISTRATOR"
+)]
 async fn deny(
     ctx: Context<'_>,
     #[description = "Utente o ruolo a cui revocare l'accesso"] target: AccessTarget,
@@ -3921,6 +3931,9 @@ async fn main() {
                             }
                             None => ctx.data().lang.bot_access_denied.clone(),
                         };
+                        let _ = ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await;
+                    } else if let poise::FrameworkError::MissingUserPermissions { ctx, .. } = error {
+                        let msg = ctx.data().lang.access_admin_only.clone();
                         let _ = ctx.send(poise::CreateReply::default().content(msg).ephemeral(true)).await;
                     } else {
                         if let poise::FrameworkError::Command { ctx, error, .. } = error {
