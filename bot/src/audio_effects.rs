@@ -248,6 +248,13 @@ fn time_stretch_wsola(samples: Vec<f32>, rate: f32, channels: u16) -> Vec<f32> {
     let hop: usize = (0.0116 * 24000.0) as usize;
     let search: i64 = (0.008 * 24000.0) as i64; // ±8 ms similarity search
 
+    // Clips shorter than a full analysis window cannot be overlap-added: the
+    // read-start clamp below would get a negative upper bound and panic
+    // (`min > max`). Leave such clips untouched.
+    if frames <= win + 1 {
+        return samples;
+    }
+
     // How far the input position advances per synthesis frame.
     let in_hop = (hop as f32 * rate).round() as i64;
 
@@ -255,7 +262,7 @@ fn time_stretch_wsola(samples: Vec<f32>, rate: f32, channels: u16) -> Vec<f32> {
     // plus one window of slack for the tail. WSOLA consumes `in_hop` input
     // samples per `hop` output samples, so the expansion factor is handled
     // by the loop; the buffer must simply never be the limiting factor.
-    let total_out: usize = (frames as f32 / rate) as usize + 2 * win;
+    let total_out: usize = ((frames as f32 / rate) as usize).saturating_add(2 * win);
     let mut output = vec![0.0f32; total_out * ch];
     let mut norm = vec![0.0f32; total_out];
     let hann: Vec<f32> = (0..win)
@@ -264,7 +271,8 @@ fn time_stretch_wsola(samples: Vec<f32>, rate: f32, channels: u16) -> Vec<f32> {
 
     let mut natural: i64 = 0; // plain-OLA input position for this output frame
     let mut out_frame: usize = 0;
-    let max_out_frames = (total_out - win) / hop;
+    let max_out_frames = total_out.saturating_sub(win) / hop.max(1);
+    let max_read = frames.saturating_sub(win + 1) as i64;
 
     // Keep going while ANY input remains (not `natural + win`): the final
     // frames read a clamped, partially zero window — otherwise up to a full
@@ -298,7 +306,7 @@ fn time_stretch_wsola(samples: Vec<f32>, rate: f32, channels: u16) -> Vec<f32> {
             }
         }
         // Clamp the read start inside the buffer, then overlap-add the frame.
-        let read = (natural + best_off).clamp(0, frames as i64 - (win as i64) - 1) as usize;
+        let read = (natural + best_off).clamp(0, max_read) as usize;
         for k in 0..win {
             let dst = (out_frame * hop + k) * ch;
             let src = (read + k) * ch;
@@ -1009,5 +1017,50 @@ mod tests {
             "stretch ratio {:.3}, expected ~1.10",
             ratio
         );
+    }
+
+    #[test]
+    fn wsola_handles_short_inputs_without_panicking() {
+        let win: usize = (0.0464 * 24000.0) as usize | 1;
+        let rate = 1.0 / 2.0f32.powf(4.0 / 12.0);
+        for channels in [1u16, 2u16] {
+            for frames in [0usize, 1, 100, win, win + 1, win + 2] {
+                let samples: Vec<f32> = (0..frames * channels as usize)
+                    .map(|i| (i as f32 * 0.01).sin() * 0.5)
+                    .collect();
+                let out = time_stretch_wsola(samples.clone(), rate, channels);
+                assert_eq!(out.len() % channels as usize, 0);
+                if frames <= win + 1 {
+                    assert_eq!(out.len(), samples.len(), "short clips must be left untouched");
+                } else {
+                    assert!(!out.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn woman_fallback_on_short_clip_does_not_panic() {
+        // Covers the in-process DSP fallback used when Praat is unavailable.
+        for channels in [1u16, 2u16] {
+            let samples: Vec<f32> = (0..100 * channels as usize)
+                .map(|i| (i as f32 * 0.02).sin() * 0.4)
+                .collect();
+            let out = apply_woman(samples, 24000, channels);
+            assert!(!out.is_empty());
+            assert_eq!(out.len() % channels as usize, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn woman_effect_on_short_mp3_does_not_panic() {
+        let samples: Vec<f32> = (0..1000)
+            .map(|i| (std::f32::consts::TAU * 124.0 * i as f32 / 24000.0).sin() * 0.4)
+            .collect();
+        let mp3 = encode_mp3(samples, 24000, 1).expect("encode short clip");
+        let out = apply_effect_to_mp3(mp3, "woman", 24000)
+            .await
+            .expect("woman effect on short clip");
+        assert!(!out.is_empty());
     }
 }
