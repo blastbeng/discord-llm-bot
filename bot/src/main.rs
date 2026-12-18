@@ -205,6 +205,33 @@ async fn resolve_voice_and_effect(
     Ok((actual_voice, actual_effect))
 }
 
+/// Map a per-request temp TTS filename
+/// (`tts_<uuid>_<voice>[_<effect>]_<hash>.mp3`, plus legacy
+/// `tts_<voice>[_<effect>]_<hash>.mp3`) back to the permanent plain cache path
+/// `audios/<voice>_<hash>.mp3` used by the Play button fallback.
+fn permanent_cache_path_from_temp(temp_path: &str) -> Option<String> {
+    let filename = std::path::Path::new(temp_path).file_name()?.to_str()?;
+    let rest = filename.strip_prefix("tts_")?;
+    let after_prefix = match rest.split_once('_') {
+        Some((first, remainder))
+            if first.len() == 32 && first.chars().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            remainder
+        }
+        _ => rest,
+    };
+    let stem = after_prefix.strip_suffix(".mp3")?;
+    let (before_hash, hash) = stem.rsplit_once('_')?;
+    if hash.len() != 32 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let voice = ["_chipmunk", "_demon", "_woman"]
+        .iter()
+        .find_map(|effect| before_hash.strip_suffix(effect))
+        .unwrap_or(before_hash);
+    Some(format!("audios/{}_{}.mp3", voice, hash))
+}
+
 /// Standard Play/Stop button row used by every TTS reply.
 fn playback_components(path: &str) -> Vec<serenity::CreateActionRow> {
     vec![serenity::CreateActionRow::Buttons(vec![
@@ -5419,21 +5446,21 @@ async fn main() {
                                     let playback_path = if tokio::fs::try_exists(file_path).await.unwrap_or(false) {
                                         file_path.to_string()
                                     } else if file_path.contains("/tts_") {
-                                        // Temp file pattern: /tmp/.../tts_voice_hash.mp3
+                                        // Temp file pattern: /tmp/.../tts_<uuid>_voice[_effect]_hash.mp3
                                         // Permanent pattern: audios/voice_hash.mp3
-                                        let filename = std::path::Path::new(file_path)
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or("");
-                                        let stripped = filename.strip_prefix("tts_").unwrap_or(filename);
-                                        let permanent = format!("audios/{}", stripped);
-                                        if tokio::fs::try_exists(&permanent).await.unwrap_or(false) {
-                                            log::info!("Play button: temp file gone, found permanent: {}", permanent);
-                                            permanent
-                                        } else {
-                                            log::warn!("Play button: file no longer exists: {} (no permanent fallback)", file_path);
-                                            component.edit_response(ctx, serenity::EditInteractionResponse::new().content(&data.lang.file_expired)).await?;
-                                            return Ok(());
+                                        let permanent = permanent_cache_path_from_temp(file_path);
+                                        match permanent {
+                                            Some(permanent)
+                                                if tokio::fs::try_exists(&permanent).await.unwrap_or(false) =>
+                                            {
+                                                log::info!("Play button: temp file gone, found permanent: {}", permanent);
+                                                permanent
+                                            }
+                                            _ => {
+                                                log::warn!("Play button: file no longer exists: {} (no permanent fallback)", file_path);
+                                                component.edit_response(ctx, serenity::EditInteractionResponse::new().content(&data.lang.file_expired)).await?;
+                                                return Ok(());
+                                            }
                                         }
                                     } else {
                                         log::warn!("Play button: file no longer exists: {}", file_path);
@@ -5982,6 +6009,34 @@ mod tests {
         prune_play_tokens(&mut tokens, now);
         assert!(!tokens.contains_key("old"));
         assert!(tokens.contains_key("new"));
+    }
+
+    #[test]
+    fn permanent_cache_path_strips_request_uuid_and_effect() {
+        let hash = "a".repeat(32);
+        let uuid = uuid::Uuid::new_v4().simple().to_string();
+        assert_eq!(
+            permanent_cache_path_from_temp(&format!("/tmp/x/tts_{uuid}_Google_{hash}.mp3")),
+            Some(format!("audios/Google_{hash}.mp3"))
+        );
+        assert_eq!(
+            permanent_cache_path_from_temp(&format!("/tmp/x/tts_{uuid}_Google_demon_{hash}.mp3")),
+            Some(format!("audios/Google_{hash}.mp3"))
+        );
+        assert_eq!(
+            permanent_cache_path_from_temp(&format!("/tmp/x/tts_{uuid}_clone_Sal_woman_{hash}.mp3")),
+            Some(format!("audios/clone_Sal_{hash}.mp3"))
+        );
+        // Legacy temp names without the request UUID still resolve.
+        assert_eq!(
+            permanent_cache_path_from_temp(&format!("/tmp/x/tts_Google_{hash}.mp3")),
+            Some(format!("audios/Google_{hash}.mp3"))
+        );
+        assert_eq!(
+            permanent_cache_path_from_temp(&format!("/tmp/x/tts_Google_chipmunk_{hash}.mp3")),
+            Some(format!("audios/Google_{hash}.mp3"))
+        );
+        assert_eq!(permanent_cache_path_from_temp("/tmp/x/other.mp3"), None);
     }
 
     #[test]

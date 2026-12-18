@@ -830,6 +830,43 @@ pub async fn get_or_generate_tts_with_effect(text: &str, voice: &str, effect: &s
     get_or_generate_tts_inner(text, voice, effect).await
 }
 
+/// Build a per-request temp audio path. Including a UUID prevents concurrent
+/// requests for the same text/voice/effect from sharing (and deleting) the same
+/// file while another playback is still reading it.
+fn temp_audio_path(temp_dir: &str, voice_token: &str, effect: Option<&str>, hash: &str) -> String {
+    let request_id = uuid::Uuid::new_v4().simple();
+    match effect {
+        Some(effect) => format!(
+            "{}/tts_{}_{}_{}_{}.mp3",
+            temp_dir, request_id, voice_token, effect, hash
+        ),
+        None => format!("{}/tts_{}_{}_{}.mp3", temp_dir, request_id, voice_token, hash),
+    }
+}
+
+/// Schedule the long fallback deletion of a per-request temp file.
+fn schedule_temp_file_cleanup(path: String) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
+        let _ = tokio::fs::remove_file(&path).await;
+    });
+}
+
+/// Write a plain cache entry atomically (unique .tmp + rename) so concurrent
+/// requests cannot observe or produce a half-written MP3/ID3 tag.
+async fn write_plain_cache_atomic(
+    plain_path: &str,
+    bytes: &[u8],
+    artist: &str,
+    text: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let tmp_path = format!("{}.{}.tmp", plain_path, uuid::Uuid::new_v4().simple());
+    tokio::fs::write(&tmp_path, bytes).await?;
+    write_id3_tags(&tmp_path, artist, text, text);
+    tokio::fs::rename(&tmp_path, plain_path).await?;
+    Ok(())
+}
+
 /// Apply an audio effect to an existing (plain) audio file on-the-fly, writing
 /// the filtered result to a temporary file that is scheduled for cleanup.
 /// Returns the temporary file path. Effects are never persisted.
@@ -843,14 +880,10 @@ async fn apply_effect_to_temp(
     let voice_token = get_voice_token(actual_voice).replace('|', "_");
     let temp_dir = std::env::var("TMP_DIR").unwrap_or_else(|_| "/tmp/discord-llm-bot".to_string());
     tokio::fs::create_dir_all(&temp_dir).await?;
-    let temp_path = format!("{}/tts_{}_{}_{}.mp3", temp_dir, voice_token, effect, hash);
+    let temp_path = temp_audio_path(&temp_dir, &voice_token, Some(effect), &hash);
     let bytes = tokio::fs::read(input_path).await?;
     compress_and_save_mp3_with_effect(bytes, &temp_path, effect).await?;
-    let path_clone = temp_path.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
-        let _ = tokio::fs::remove_file(&path_clone).await;
-    });
+    schedule_temp_file_cleanup(temp_path.clone());
     Ok(temp_path)
 }
 
@@ -926,10 +959,9 @@ async fn get_or_generate_tts_inner(text: &str, voice: &str, effect: &str) -> Res
         if save_mp3 && fallback_used.is_none() {
             let plain_path = get_file_path(&actual_voice, text);
             if !tokio::fs::try_exists(&plain_path).await.unwrap_or(false) {
-                tokio::fs::write(&plain_path, &bytes).await?;
                 // Same tags the sidecar wrote: artist "clone:<name>",
                 // title/lyrics = text (so /random can recover the sentence).
-                write_id3_tags(&plain_path, &format!("clone:{actual_voice}"), text, text);
+                write_plain_cache_atomic(&plain_path, &bytes, &format!("clone:{actual_voice}"), text).await?;
             }
             if apply_effect {
                 let temp_path = apply_effect_to_temp(&plain_path, text, effect, &actual_voice).await?;
@@ -938,22 +970,18 @@ async fn get_or_generate_tts_inner(text: &str, voice: &str, effect: &str) -> Res
             return Ok(TtsResult { file_path: plain_path, actual_voice, fallback_used: None });
         }
         tokio::fs::create_dir_all(&temp_dir).await?;
-        let temp_path = if apply_effect {
-            format!("{}/tts_{}_{}_{}.mp3", temp_dir, get_voice_token(&actual_voice).replace('|', "_"), effect, hash)
-        } else {
-            format!("{}/tts_{}_{}.mp3", temp_dir, get_voice_token(&actual_voice).replace('|', "_"), hash)
-        };
+        let temp_path = temp_audio_path(
+            &temp_dir,
+            &get_voice_token(&actual_voice).replace('|', "_"),
+            apply_effect.then_some(effect),
+            &hash,
+        );
         if apply_effect {
             compress_and_save_mp3_with_effect(bytes, &temp_path, effect).await?;
         } else {
             tokio::fs::write(&temp_path, &bytes).await?;
         }
-        let path_clone = temp_path.clone();
-        tokio::spawn(async move {
-            // Safe fallback only: normal cleanup happens on track End.
-            tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
-            let _ = tokio::fs::remove_file(&path_clone).await;
-        });
+        schedule_temp_file_cleanup(temp_path.clone());
         return Ok(TtsResult { file_path: temp_path, actual_voice, fallback_used });
     }
 
@@ -970,27 +998,16 @@ async fn get_or_generate_tts_inner(text: &str, voice: &str, effect: &str) -> Res
     if save_mp3 {
         let plain_path = get_file_path(&actual_voice, text);
         if !tokio::fs::try_exists(&plain_path).await.unwrap_or(false) {
+            // Title is the spoken text, artist is the voice — so the audio
+            // shows e.g. "Google - <sentence>" instead of "Google - Google".
+            write_plain_cache_atomic(&plain_path, &bytes, &actual_voice, text).await?;
             if apply_effect {
                 // Write the effected audio to a temp file for playback…
                 tokio::fs::create_dir_all(&temp_dir).await?;
-                let temp_path = format!("{}/tts_{}_{}_{}.mp3", temp_dir, voice_token, effect, hash);
-                compress_and_save_mp3_with_effect(bytes.clone(), &temp_path, effect).await?;
-                // …and cache the raw Google TTS bytes for future reuse (no MP3 round-trip).
-                tokio::fs::write(&plain_path, &bytes).await?;
-                // Title is the spoken text, artist is the voice — so the audio
-                // shows e.g. "Google - <sentence>" instead of "Google - Google".
-                write_id3_tags(&plain_path, &actual_voice, text, text);
-                let path_clone = temp_path.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
-                    let _ = tokio::fs::remove_file(&path_clone).await;
-                });
+                let temp_path = temp_audio_path(&temp_dir, &voice_token, Some(effect), &hash);
+                compress_and_save_mp3_with_effect(bytes, &temp_path, effect).await?;
+                schedule_temp_file_cleanup(temp_path.clone());
                 return Ok(TtsResult { file_path: temp_path, actual_voice, fallback_used: None });
-            } else {
-                // No effect - write raw Google TTS bytes directly to cache
-                tokio::fs::write(&plain_path, &bytes).await?;
-                // The title is the spoken text, the artist is the voice.
-                write_id3_tags(&plain_path, &actual_voice, text, text);
             }
         }
         // Plain audio now cached — return it (no effect path).
@@ -999,11 +1016,12 @@ async fn get_or_generate_tts_inner(text: &str, voice: &str, effect: &str) -> Res
 
     // 4) Disk saving disabled — write plain or effected audio to a temp file.
     tokio::fs::create_dir_all(&temp_dir).await?;
-    let temp_path = if apply_effect {
-        format!("{}/tts_{}_{}_{}.mp3", temp_dir, voice_token, effect, hash)
-    } else {
-        format!("{}/tts_{}_{}.mp3", temp_dir, voice_token, hash)
-    };
+    let temp_path = temp_audio_path(
+        &temp_dir,
+        &voice_token,
+        apply_effect.then_some(effect),
+        &hash,
+    );
     
     if apply_effect {
         compress_and_save_mp3_with_effect(bytes, &temp_path, effect).await?;
@@ -1012,17 +1030,26 @@ async fn get_or_generate_tts_inner(text: &str, voice: &str, effect: &str) -> Res
         // unnecessary MP3 decode/encode round-trip which can cause audio corruption
         tokio::fs::write(&temp_path, &bytes).await?;
     }
-    let path_clone = temp_path.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
-        let _ = tokio::fs::remove_file(&path_clone).await;
-    });
+    schedule_temp_file_cleanup(temp_path.clone());
     Ok(TtsResult { file_path: temp_path, actual_voice, fallback_used: None })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::cache_file_matches_voice;
+    use super::{cache_file_matches_voice, temp_audio_path};
+
+    #[test]
+    fn temp_audio_paths_are_unique_per_request() {
+        let first = temp_audio_path("/tmp/x", "Google", Some("echo"), "abc");
+        let second = temp_audio_path("/tmp/x", "Google", Some("echo"), "abc");
+        assert_ne!(first, second);
+        assert!(first.starts_with("/tmp/x/tts_"));
+        assert!(first.ends_with("_Google_echo_abc.mp3"));
+        let plain_first = temp_audio_path("/tmp/x", "Google", None, "abc");
+        let plain_second = temp_audio_path("/tmp/x", "Google", None, "abc");
+        assert_ne!(plain_first, plain_second);
+        assert!(plain_first.ends_with("_Google_abc.mp3"));
+    }
 
     #[test]
     fn voice_cache_match_is_exact_and_collision_safe() {
