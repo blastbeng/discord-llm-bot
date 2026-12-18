@@ -8,11 +8,18 @@
 
 use regex::Regex;
 
-/// A single sound result from MyInstants.
+/// A single sound result: either a remote MyInstants URL or a local upload.
 #[derive(Clone, Debug)]
 pub struct SoundItem {
     pub title: String,
+    /// Remote HTTP URL or local file path.
     pub url: String,
+    /// Stable key used to persist favorites (`local:<id>` or `remote:<url>`).
+    pub key: String,
+    /// Local upload row id when this is a guild-local sound.
+    pub local_id: Option<i64>,
+    /// Whether the current user marked this sound as favorite.
+    pub favorite: bool,
 }
 
 /// A soundboard session: the search results plus pagination/effect state.
@@ -93,9 +100,13 @@ pub async fn search(query: &str) -> Result<Vec<SoundItem>, String> {
         } else {
             format!("{}{}", BASE_URL, url)
         };
+        let key = format!("remote:{}", full_url);
         items.push(SoundItem {
             title,
             url: full_url,
+            key,
+            local_id: None,
+            favorite: false,
         });
     }
 
@@ -103,6 +114,56 @@ pub async fn search(query: &str) -> Result<Vec<SoundItem>, String> {
         return Err("No sounds found for that search on MyInstants.".to_string());
     }
     Ok(items)
+}
+
+/// Build a local soundboard item for a stored upload.
+pub fn local_item(id: i64, name: String, file_path: String) -> SoundItem {
+    SoundItem {
+        title: name,
+        url: file_path,
+        key: format!("local:{}", id),
+        local_id: Some(id),
+        favorite: false,
+    }
+}
+
+/// Mark favorites and move them to the top, preserving the relative order of
+/// both favorite and non-favorite results.
+pub fn apply_favorites(items: &mut [SoundItem], favorites: &[String]) {
+    for item in items.iter_mut() {
+        item.favorite = favorites.iter().any(|key| key == &item.key);
+    }
+    items.sort_by_key(|item| !item.favorite);
+}
+
+/// Detect a supported audio container from its magic bytes.
+pub fn detect_audio_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    if bytes.starts_with(b"fLaC") {
+        Some("flac")
+    } else if bytes.starts_with(b"OggS") {
+        Some("ogg")
+    } else if bytes.starts_with(b"RIFF") {
+        Some("wav")
+    } else if bytes.starts_with(b"ID3") || (bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0) {
+        Some("mp3")
+    } else {
+        None
+    }
+}
+
+/// Validate/normalize a soundboard upload name (1-60 visible characters).
+pub fn sanitize_upload_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 60 {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 /// Whether a soundboard session is past its TTL.
@@ -182,6 +243,42 @@ mod tests {
         assert_eq!(page_bounds(12, 0), (0, 0, 5, 3));
         assert_eq!(page_bounds(12, 2), (2, 10, 12, 3));
         assert_eq!(page_bounds(12, 99), (2, 10, 12, 3));
+    }
+
+    #[test]
+    fn favorites_are_sorted_first() {
+        let mut items = vec![
+            SoundItem {
+                title: "a".to_string(),
+                url: "u1".to_string(),
+                key: "remote:u1".to_string(),
+                local_id: None,
+                favorite: false,
+            },
+            SoundItem {
+                title: "b".to_string(),
+                url: "u2".to_string(),
+                key: "local:2".to_string(),
+                local_id: Some(2),
+                favorite: false,
+            },
+        ];
+        apply_favorites(&mut items, &["local:2".to_string()]);
+        assert_eq!(items[0].title, "b");
+        assert!(items[0].favorite);
+        assert!(!items[1].favorite);
+    }
+
+    #[test]
+    fn detects_audio_magic_and_validates_upload_names() {
+        assert_eq!(detect_audio_extension(b"ID3\x04--"), Some("mp3"));
+        assert_eq!(detect_audio_extension(b"OggSxxxx"), Some("ogg"));
+        assert_eq!(detect_audio_extension(b"RIFFxxxx"), Some("wav"));
+        assert_eq!(detect_audio_extension(b"fLaCxxxx"), Some("flac"));
+        assert_eq!(detect_audio_extension(b"<html>"), None);
+        assert_eq!(sanitize_upload_name("  Hello  ").as_deref(), Some("Hello"));
+        assert!(sanitize_upload_name("   ").is_none());
+        assert!(sanitize_upload_name(&"x".repeat(61)).is_none());
     }
 
     #[test]

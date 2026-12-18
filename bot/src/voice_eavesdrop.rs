@@ -37,6 +37,18 @@ pub async fn is_enabled_for_guild(pool: &SqlitePool, guild_id: u64) -> Result<bo
     }
 }
 
+/// Eavesdrop interval range for one guild: per-guild min/max overrides with
+/// the env defaults as fallback, clamped/ordered safely.
+pub async fn eavesdrop_secs_range_for_guild(pool: &SqlitePool, guild_id: u64) -> (u64, u64) {
+    let (env_min, env_max) = lang::eavesdrop_secs_range();
+    let settings = crate::database::load_guild_settings(pool, guild_id)
+        .await
+        .unwrap_or_default();
+    let min = settings.eavesdrop_min_secs.unwrap_or(env_min);
+    let max = settings.eavesdrop_max_secs.unwrap_or(env_max);
+    lang::normalize_eavesdrop_secs_range(min, max)
+}
+
 /// Validate an LLM response — reject anything that looks like a safety block,
 /// JSON, or noise. Refusal wording is delegated to the shared heuristics in
 /// [`llm::looks_like_refusal`] so eavesdrop, welcome, goodbye, here-i-am and
@@ -208,10 +220,11 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
                 human_count
             );
 
+            let (min_secs, max_secs) =
+                eavesdrop_secs_range_for_guild(&db_pool, guild_id.get()).await;
             {
                 let mut state = state.write().await;
                 let mut rng = rand::thread_rng();
-                let (min_secs, max_secs) = lang::eavesdrop_secs_range();
                 let secs = rng.gen_range(min_secs..=max_secs);
                 state.next_eavesdrop_secs = Some(secs);
             }
@@ -247,7 +260,8 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
                 st.announced_channels.insert(channel_id.get())
             };
             if should_announce {
-                let announcement = lang::Lang::new().eavesdrop_announcement;
+                let lang_code = crate::database::guild_language(&db_pool, guild_id.get()).await;
+                let announcement = lang::Lang::for_code(&lang_code).eavesdrop_announcement;
                 if let Err(e) = channel_id.say(&ctx, announcement).await {
                     log::warn!(
                         "voice_eavesdrop: failed to announce in channel {}: {}",
@@ -332,7 +346,7 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: cra
             }
 
             let pool = db_pool.clone();
-            let lang_code = std::env::var("LANG").unwrap_or_else(|_| "ita".to_string());
+            let lang_code = crate::database::guild_language(&pool, guild_id.get()).await;
 
             // Fetch random sentences from DB for style context
             let db_sentences = match llm::fetch_random_sentences(&pool, 30).await {
@@ -439,19 +453,18 @@ async fn play_eavesdrop_audio(
 
     let mut handler = handler_lock.lock().await;
     let path_for_cleanup = file_path.clone();
-    let source = songbird::input::File::new(file_path);
-    // Centralized playback: self-demutes the bot if server-muted (and
-    // self-untimeouts if server-timed-out), then applies
-    // the guild's volume.
-    let track = crate::play_with_volume(ctx, &mut handler, source.into(), volume, guild_id).await;
-    crate::attach_temp_cleanup(&track, &path_for_cleanup);
-    crate::register_track_meta_with_path(
-        &track,
+    // Centralized playback: self-demutes/self-untimeouts the bot, applies the
+    // guild volume, attaches temp cleanup and registers track metadata.
+    let _track = crate::play_file_with_metadata(
+        ctx,
+        &mut handler,
+        volume,
+        guild_id,
+        &path_for_cleanup,
         "Ascolto casuale",
         "Google",
-        &path_for_cleanup,
-        guild_id,
-    );
+    )
+    .await;
 
     Ok(())
 }
