@@ -1,4 +1,4 @@
-FROM rust:1.96-slim AS chef
+FROM rust:1.99-slim AS chef
 RUN cargo install cargo-chef --locked
 WORKDIR /app
 
