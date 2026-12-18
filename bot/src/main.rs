@@ -3455,103 +3455,138 @@ impl poise::SlashArgument for AccessTarget {
     }
 }
 
-/// Format slash command options into a readable log string.
+/// Format slash command options into readable lines (no IDs).
 fn format_resolved_options(options: &[serenity::ResolvedOption<'_>]) -> String {
     options
         .iter()
         .map(|option| {
             let value = match &option.value {
-                serenity::ResolvedValue::String(text) => format!("{:?}", text),
+                serenity::ResolvedValue::String(text) => text.to_string(),
                 serenity::ResolvedValue::Integer(value) => value.to_string(),
                 serenity::ResolvedValue::Number(value) => value.to_string(),
-                serenity::ResolvedValue::Boolean(value) => value.to_string(),
-                serenity::ResolvedValue::User(user, _) => format!("@{} (ID: {})", user.name, user.id),
-                serenity::ResolvedValue::Role(role) => format!("@{} (ID: {})", role.name, role.id),
+                serenity::ResolvedValue::Boolean(value) => {
+                    if *value { "sì" } else { "no" }.to_string()
+                }
+                serenity::ResolvedValue::User(user, _) => {
+                    format!("@{}", user.global_name.as_deref().unwrap_or(&user.name))
+                }
+                serenity::ResolvedValue::Role(role) => format!("@{}", role.name),
                 serenity::ResolvedValue::Channel(channel) => match &channel.name {
-                    Some(name) => format!("#{} (ID: {})", name, channel.id),
-                    None => format!("#{}", channel.id),
+                    Some(name) => format!("#{}", name),
+                    None => "canale".to_string(),
                 },
                 serenity::ResolvedValue::Attachment(attachment) => attachment.filename.clone(),
                 serenity::ResolvedValue::SubCommand(options)
                 | serenity::ResolvedValue::SubCommandGroup(options) => {
-                    format!("[{}]", format_resolved_options(options))
+                    format_resolved_options(options).replace('\n', ", ")
                 }
                 _ => "?".to_string(),
             };
-            format!("{}={}", option.name, value)
+            format!("**{}**: {}", option.name, value)
         })
         .collect::<Vec<_>>()
-        .join(", ")
+        .join("\n")
 }
 
-/// Log every command invocation to the configured audit channel.
+/// Log every command invocation to the configured audit channel as a readable embed.
 fn log_command_usage(ctx: Context<'_>) {
     let Some(log_channel_id) = ctx.data().command_log_channel_id else {
         return;
     };
 
-    let (command_name, arguments, target) = match ctx {
+    let (command_name, arguments, target, channel_label) = match ctx {
         Context::Application(app) => {
             if app.interaction_type != poise::CommandInteractionType::Command {
                 return;
             }
             let interaction = app.interaction;
             let name = interaction.data.name.clone();
+            let command_display = match interaction.data.kind {
+                serenity::CommandType::ChatInput => format!("/{}", name),
+                _ => name.clone(),
+            };
             let arguments = format_resolved_options(&interaction.data.options());
             let target = match interaction.data.target() {
-                Some(serenity::ResolvedTarget::User(user, _)) => format!(
-                    "\n🎯 **Target**: {} (ID: {})",
-                    user.global_name.as_deref().unwrap_or(&user.name),
-                    user.id
-                ),
-                Some(serenity::ResolvedTarget::Message(message)) => format!(
-                    "\n🎯 **Target message**: {} (ID: {})",
-                    message.author.name, message.id
-                ),
+                Some(serenity::ResolvedTarget::User(user, _)) => {
+                    user.global_name.clone().unwrap_or_else(|| user.name.clone())
+                }
+                Some(serenity::ResolvedTarget::Message(message)) => {
+                    format!(
+                        "Messaggio di {}",
+                        message
+                            .author
+                            .global_name
+                            .as_deref()
+                            .unwrap_or(&message.author.name)
+                    )
+                }
                 _ => String::new(),
             };
-            (name, arguments, target)
+            let channel_name = application_channel_name(ctx, interaction);
+            (command_display, arguments, target, channel_name)
         }
-        Context::Prefix(prefix) => (prefix.command.name.clone(), String::new(), String::new()),
+        Context::Prefix(prefix) => (
+            prefix.command.name.clone(),
+            String::new(),
+            String::new(),
+            channel_name_for(ctx),
+        ),
     };
 
     let author = ctx.author();
     let author_name = author.global_name.as_deref().unwrap_or(&author.name);
-    let guild = ctx
-        .guild_id()
-        .map(|id| id.to_string())
-        .unwrap_or_else(|| "DM".to_string());
-    let channel_label = match ctx {
-        Context::Application(app) => match app
-            .interaction
-            .channel
-            .as_ref()
-            .and_then(|channel| channel.name.as_deref())
-        {
-            Some(name) => format!("#{} (ID: {})", name, ctx.channel_id()),
-            None => format!("ID: {}", ctx.channel_id()),
-        },
-        Context::Prefix(_) => format!("ID: {}", ctx.channel_id()),
-    };
-    let args_line = if arguments.is_empty() {
-        String::new()
-    } else {
-        format!("\n⚙️ **Argomenti**: {}", arguments)
-    };
-    let mut text = format!(
-        "📝 **Comando**: `{}`\n👤 **Utente**: {} (ID: {})\n🏰 **Guild**: {}\n💬 **Canale**: {}{}{}",
-        command_name, author_name, author.id, guild, channel_label, args_line, target
-    );
-    if text.chars().count() > 1900 {
-        text = text.chars().take(1900).collect::<String>() + "…";
+
+    let mut embed = serenity::CreateEmbed::new()
+        .title("📝 Comando eseguito")
+        .colour(0x5865F2)
+        .field("👤 Utente", author_name, false)
+        .field("🧩 Comando", format!("`{}`", command_name), false)
+        .field("💬 Canale", channel_label, false)
+        .timestamp(serenity::Timestamp::now());
+
+    if !target.is_empty() {
+        embed = embed.field("🎯 Target", target, false);
+    }
+    if !arguments.is_empty() {
+        let args = if arguments.chars().count() > 1024 {
+            arguments.chars().take(1021).collect::<String>() + "…"
+        } else {
+            arguments
+        };
+        embed = embed.field("⚙️ Argomenti", args, false);
     }
 
     let http = ctx.serenity_context().http.clone();
     tokio::spawn(async move {
-        if let Err(e) = log_channel_id.say(&http, text).await {
+        let message = serenity::CreateMessage::new().embed(embed);
+        if let Err(e) = log_channel_id.send_message(&http, message).await {
             log::warn!("command log: failed to send log to channel {}: {}", log_channel_id, e);
         }
     });
+}
+
+/// Resolve a readable channel label (#name) without exposing numeric IDs.
+fn channel_name_for(ctx: Context<'_>) -> String {
+    if let Some(guild_id) = ctx.guild_id() {
+        if let Some(guild) = ctx.cache().guild(guild_id) {
+            if let Some(channel) = guild.channels.get(&ctx.channel_id()) {
+                return format!("#{}", channel.name);
+            }
+        }
+    } else {
+        return "Messaggio diretto".to_string();
+    }
+    "Canale sconosciuto".to_string()
+}
+
+fn application_channel_name(
+    ctx: Context<'_>,
+    interaction: &serenity::CommandInteraction,
+) -> String {
+    if let Some(name) = interaction.channel.as_ref().and_then(|channel| channel.name.as_deref()) {
+        return format!("#{}", name);
+    }
+    channel_name_for(ctx)
 }
 
 /// Whether the invoking user is the server owner, an administrator, or the
