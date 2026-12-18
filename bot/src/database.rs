@@ -109,6 +109,19 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // Temporary join-to-create voice rooms, persisted so a restart can
+    // recognize occupied rooms and clean up abandoned ones.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS temp_voice_channels (
+            channel_id TEXT PRIMARY KEY,
+            guild_id TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )",
+    )
+    .execute(pool)
+    .await?;
+
     // Migrate legacy Python bot tables that only had id + sentence columns.
     // SQLite doesn't support ADD COLUMN IF NOT EXISTS, so we check
     // PRAGMA table_info and add columns conditionally.
@@ -802,6 +815,54 @@ pub async fn list_eavesdrop_excluded_channels(
     Ok(ids.into_iter().filter_map(|s| s.parse().ok()).collect())
 }
 
+/// Persist a temporary voice room created for a user.
+pub async fn save_temp_voice_channel(
+    pool: &SqlitePool,
+    channel_id: u64,
+    guild_id: u64,
+    owner_id: u64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO temp_voice_channels (channel_id, guild_id, owner_id)
+         VALUES (?, ?, ?)
+         ON CONFLICT(channel_id) DO UPDATE SET
+            guild_id = excluded.guild_id,
+            owner_id = excluded.owner_id",
+    )
+    .bind(channel_id.to_string())
+    .bind(guild_id.to_string())
+    .bind(owner_id.to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Remove a temporary voice room row.
+pub async fn delete_temp_voice_channel(
+    pool: &SqlitePool,
+    channel_id: u64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM temp_voice_channels WHERE channel_id = ?")
+        .bind(channel_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Load all persisted temporary voice rooms as `(channel_id, guild_id, owner_id)`.
+pub async fn load_temp_voice_channels(
+    pool: &SqlitePool,
+) -> Result<Vec<(u64, u64, u64)>, sqlx::Error> {
+    let rows: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT channel_id, guild_id, owner_id FROM temp_voice_channels")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(c, g, o)| Some((c.parse().ok()?, g.parse().ok()?, o.parse().ok()?)))
+        .collect())
+}
+
 /// Get comprehensive database statistics
 pub async fn get_db_statistics(pool: &SqlitePool) -> Result<String, sqlx::Error> {
     // Fetch various metrics from the database
@@ -1007,12 +1068,34 @@ mod tests {
             list_eavesdrop_excluded_channels(&pool, 1).await.unwrap(),
             vec![111, 222]
         );
-        assert!(list_eavesdrop_excluded_channels(&pool, 2).await.unwrap().is_empty());
-        assert!(remove_eavesdrop_excluded_channel(&pool, 1, 111).await.unwrap());
-        assert!(!remove_eavesdrop_excluded_channel(&pool, 1, 111).await.unwrap());
+        assert!(list_eavesdrop_excluded_channels(&pool, 2)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(remove_eavesdrop_excluded_channel(&pool, 1, 111)
+            .await
+            .unwrap());
+        assert!(!remove_eavesdrop_excluded_channel(&pool, 1, 111)
+            .await
+            .unwrap());
         assert_eq!(
             list_eavesdrop_excluded_channels(&pool, 1).await.unwrap(),
             vec![222]
+        );
+    }
+
+    #[tokio::test]
+    async fn temp_voice_channels_persist_and_delete() {
+        let pool = test_pool().await;
+        save_temp_voice_channel(&pool, 500, 1, 42).await.unwrap();
+        save_temp_voice_channel(&pool, 501, 1, 43).await.unwrap();
+        let mut loaded = load_temp_voice_channels(&pool).await.unwrap();
+        loaded.sort();
+        assert_eq!(loaded, vec![(500, 1, 42), (501, 1, 43)]);
+        delete_temp_voice_channel(&pool, 500).await.unwrap();
+        assert_eq!(
+            load_temp_voice_channels(&pool).await.unwrap(),
+            vec![(501, 1, 43)]
         );
     }
 }

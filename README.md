@@ -154,18 +154,33 @@ Repository secrets needed by the workflow: `DOCKERHUB_USERNAME` and
 | `/stop` | Stop the current playback |
 | `/speak <text> [voice] [effect]` | Synthesise and play text |
 | `/random [search] [voice] [effect]` | Play a random sentence, optionally filtered by text |
-| `/ask <question> [voice] [effect]` | Ask the LLM and speak the answer |
+| `/ask <question> [voice] [effect] [text_only] [web_search]` | Ask the LLM; speak the answer unless `text_only` is true. Conversation history is persisted per guild, and `web_search` can be toggled per request |
 | `/translate <text> <lang> [voice] [effect]` | Translate via LLM, then speak |
 | `/joke [voice] [effect]` | Fetch a random joke and speak it |
 | `/soundboard <search> [effect]` | Search MyInstants and play a chosen sound |
 | `/audio <file>` | Play an uploaded audio file |
+| `/play <url>`, `/playnext <url>` | Play or queue a direct audio-file URL |
+| `/queue`, `/skip`, `/pause`, `/resume`, `/nowplaying` | Show and control playback |
+| `/loop <off\|track\|queue>` | Set the queue loop mode |
+| `/queue-remove <position>`, `/queue-clear`, `/queue-shuffle` | Manage the upcoming queue |
 | `/volume <0-100>` | Set playback volume |
+| `/ping`, `/health` | Latency and runtime metrics |
 | `/stats` | Database, cache, CPU/RAM, uptime, LLM chain size |
 | `/help` | Interactive, categorised help |
+| `/nickname @user [nickname]`, `/tempnick @user <nickname> <minutes>` | Rename a member, or rename temporarily and restore automatically |
+| `/move @user <channel>`, `/disconnect @user`, `/move-all <from> <to> [confirm]` | Move or disconnect voice members; mass-move requires confirmation |
+| `/voicemute @user [enabled] [minutes]`, `/voicedeaf @user [enabled] [minutes]` | Server-mute/deafen a member in voice, optionally with an expiry |
+| `/movebot [channel]` | Move the bot to a voice channel, or back to the previous one |
+| `/allow @user\|@role [hours]`, `/deny @user\|@role`, `/access-list [page]` | Manage per-guild bot access (with optional expiry) |
+| `/eavesdrop`, `/eavesdrop-exclude [channel] [exclude]`, `/tempvoice <action>` | Per-guild eavesdrop and temporary-room controls |
 | `/createvoice`, `/myvoices`, `/deletevoice` | Voice cloning (see below) |
-| `/enable`, `/disable` | Toggle voice eavesdropping at runtime |
+| `/reset-chat` | Clear the persisted LLM conversation history |
+| `/settings` | Show effective per-guild settings |
 | `/restart`, `/rename`, `/avatar` | Admin only, home guild only |
 | `/clone @user <name>` | Owner-only command (server owner or `ADMIN_ID`; hidden from non-admins in Discord): record a user live and clone their voice |
+
+Right-click a user → Apps also exposes `Rinomina utente`, `Sposta utente` and
+`Disconnetti utente`.
 
 Every audio command accepts `effect=none|chipmunk|demon|woman|random` and an
 optional voice; `random` picks a real effect (or none) uniformly.
@@ -188,8 +203,19 @@ of a random speaker in its channel (Songbird voice receive), transcribes it with
 the fish.audio ASR endpoint, and sends the transcript plus username to the LLM so
 the roast reacts to what was actually said. Without a fish.audio key it still
 comments, based on the username alone. The interval is randomised between
-`VOICE_EAVESDROP_MIN_SECS` and `VOICE_EAVESDROP_MAX_SECS`, and `/enable` /
-`/disable` flip it without a restart.
+`VOICE_EAVESDROP_MIN_SECS` and `VOICE_EAVESDROP_MAX_SECS`. The toggle is stored
+per guild in SQLite; `/enable` and `/disable` change it without a restart, and
+`/eavesdrop-exclude` removes specific voice channels from eavesdropping. The bot
+posts a short announcement in a channel the first time it starts listening
+there.
+
+### Temporary voice rooms (optional)
+
+Set `TEMP_VOICE_CREATE_CHANNEL_ID` to a lobby voice channel: joining it creates
+a private temporary room owned by the user. Rooms are persisted in SQLite,
+restored or cleaned up on startup, and limited by `TEMP_VOICE_MAX_ACTIVE`
+(default 1) and `TEMP_VOICE_COOLDOWN_SECS` (default 30). Owners manage their room
+with `/tempvoice` (`rename`, `lock`, `unlock`, `limit`, `kick`, `delete`).
 
 ### Self-healing
 
@@ -279,6 +305,7 @@ variable; the highlights:
 | `LLM_GROW_STEPS` | steps of the token-grow ladder on truncated answers |
 | `AUTO_JOIN_*` | automatic join / welcome / goodbye / here-I-am / idle disconnect |
 | `VOICE_EAVESDROP_*` | eavesdrop switch and interval |
+| `TEMP_VOICE_CREATE_CHANNEL_ID`, `TEMP_VOICE_MAX_ACTIVE`, `TEMP_VOICE_COOLDOWN_SECS` | temporary voice rooms and anti-spam limits |
 | `FISH_AUDIO_*`, `VOICECLONE_SHARED_OWNER` | voice cloning |
 
 Nothing in the repository contains credentials: `.env`, `.env.telegram`,

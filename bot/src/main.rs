@@ -35,6 +35,43 @@ static BOOT_TIME: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock:
 /// blocking ~200ms on CPU sampling. Stored as `(cpu_percent, ram_percent)`.
 static SYSTEM_STATS: std::sync::Mutex<Option<(f32, f32)>> = std::sync::Mutex::new(None);
 
+/// Last voice channel the bot was in before a manual /movebot, per guild.
+static PREVIOUS_BOT_CHANNEL: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u64, u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+const VOICE_ACTION_MUTE: u8 = 0;
+const VOICE_ACTION_DEAF: u8 = 1;
+
+type VoiceActionKey = (u64, u64, u8);
+type VoiceActionGenerations = std::sync::Mutex<std::collections::HashMap<VoiceActionKey, u64>>;
+
+/// Generations prevent an expired temporary mute/deafen task from undoing a
+/// newer manual action performed by a moderator.
+static VOICE_ACTION_GENERATIONS: std::sync::LazyLock<VoiceActionGenerations> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn bump_voice_action_generation(guild_id: u64, user_id: u64, kind: u8) -> u64 {
+    let mut map = VOICE_ACTION_GENERATIONS.lock().unwrap();
+    let entry = map.entry((guild_id, user_id, kind)).or_insert(0);
+    *entry = entry.wrapping_add(1);
+    *entry
+}
+
+fn voice_action_generation_is_current(
+    guild_id: u64,
+    user_id: u64,
+    kind: u8,
+    generation: u64,
+) -> bool {
+    VOICE_ACTION_GENERATIONS
+        .lock()
+        .unwrap()
+        .get(&(guild_id, user_id, kind))
+        .copied()
+        == Some(generation)
+}
+
 /// Per-guild playback volumes (guild id -> 0.0..=1.0), persisted in SQLite.
 pub type GuildVolumes = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, f32>>>;
 
@@ -4664,13 +4701,17 @@ async fn cap_soundboard_cache(cache_dir: &str, max_files: usize) {
     }
 }
 
-/// Toggle voice eavesdropping runtime flag and reply with a lang message.
+/// Toggle voice eavesdropping for this guild (persisted in SQLite) and reply
+/// with a localized message.
 async fn toggle_eavesdrop(ctx: Context<'_>, enable: bool) -> Result<(), Error> {
     ctx.defer_ephemeral().await?;
     let action = if enable { "enable" } else { "disable" };
-    let guild_id = ctx.guild_id().unwrap();
+    let Some(guild_id) = ctx.guild_id() else {
+        reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
+        return Ok(());
+    };
     log::info!(
-        "[GUILDID : {}] {} command invoked by user {}",
+        "[GUILDID : {}] {} eavesdrop command invoked by user {}",
         guild_id,
         action,
         ctx.author().id
@@ -4689,8 +4730,15 @@ async fn toggle_eavesdrop(ctx: Context<'_>, enable: bool) -> Result<(), Error> {
         return Ok(());
     }
 
-    match voice_eavesdrop::set_enabled(enable).await {
-        Some(_) => {
+    match voice_eavesdrop::set_enabled_for_guild(&ctx.data().db_pool, guild_id.get(), enable).await
+    {
+        Ok(_) => {
+            log::info!(
+                "[GUILDID : {}] eavesdrop {} persisted by user {}",
+                guild_id,
+                action,
+                ctx.author().id
+            );
             let msg = if enable {
                 &lang.eavesdrop_enabled
             } else {
@@ -4699,7 +4747,13 @@ async fn toggle_eavesdrop(ctx: Context<'_>, enable: bool) -> Result<(), Error> {
             ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
                 .await?;
         }
-        None => {
+        Err(e) => {
+            log::error!(
+                "[GUILDID : {}] eavesdrop {} failed: {}",
+                guild_id,
+                action,
+                e
+            );
             ctx.send(
                 poise::CreateReply::default()
                     .content(&lang.eavesdrop_not_ready)
@@ -4734,17 +4788,335 @@ async fn eavesdrop(
         "on" | "enable" => toggle_eavesdrop(ctx, true).await,
         "off" | "disable" => toggle_eavesdrop(ctx, false).await,
         _ => {
-            let lang = &ctx.data().lang;
-            let msg = match voice_eavesdrop::is_enabled().await {
-                Some(true) => lang.eavesdrop_status_on.clone(),
-                Some(false) => lang.eavesdrop_status_off.clone(),
-                None => lang.eavesdrop_not_ready.clone(),
+            let Some(guild_id) = ctx.guild_id() else {
+                reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
+                return Ok(());
             };
+            let lang = &ctx.data().lang;
+            let msg =
+                match voice_eavesdrop::is_enabled_for_guild(&ctx.data().db_pool, guild_id.get())
+                    .await
+                {
+                    Ok(true) => lang.eavesdrop_status_on.clone(),
+                    Ok(false) => lang.eavesdrop_status_off.clone(),
+                    Err(_) => lang.eavesdrop_not_ready.clone(),
+                };
             ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
                 .await?;
             Ok(())
         }
     }
+}
+
+/// Exclude/re-include a voice channel from eavesdrop or list exclusions (admin only).
+#[poise::command(slash_command, rename = "eavesdrop-exclude", user_cooldown = 3)]
+async fn eavesdrop_exclude(
+    ctx: Context<'_>,
+    #[description = "Canale vocale da escludere o reincludere (omesso = lista)"]
+    #[channel_types("Voice")]
+    channel: Option<serenity::GuildChannel>,
+    #[description = "true per escludere, false per reincludere (default: true)"] exclude: Option<
+        bool,
+    >,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+    if !is_server_admin(ctx, guild_id).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.access_admin_only)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    match channel {
+        Some(ch) => {
+            let do_exclude = exclude.unwrap_or(true);
+            let result = if do_exclude {
+                database::add_eavesdrop_excluded_channel(
+                    &ctx.data().db_pool,
+                    guild_id.get(),
+                    ch.id.get(),
+                )
+                .await
+            } else {
+                database::remove_eavesdrop_excluded_channel(
+                    &ctx.data().db_pool,
+                    guild_id.get(),
+                    ch.id.get(),
+                )
+                .await
+            };
+            match result {
+                Ok(_) => {
+                    log::info!(
+                        "[GUILDID : {}] eavesdrop channel {} {} by user {}",
+                        guild_id,
+                        ch.id,
+                        if do_exclude {
+                            "excluded"
+                        } else {
+                            "re-included"
+                        },
+                        ctx.author().id
+                    );
+                    let template = if do_exclude {
+                        &lang.eavesdrop_exclude_added
+                    } else {
+                        &lang.eavesdrop_exclude_removed
+                    };
+                    let msg = template.replacen("{}", &format!("<#{}>", ch.id), 1);
+                    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+                        .await?;
+                }
+                Err(e) => {
+                    log::error!("eavesdrop-exclude: database error: {}", e);
+                    ctx.send(
+                        poise::CreateReply::default()
+                            .content(lang.access_error.replacen("{}", &e.to_string(), 1))
+                            .ephemeral(true),
+                    )
+                    .await?;
+                }
+            }
+        }
+        None => {
+            let ids =
+                database::list_eavesdrop_excluded_channels(&ctx.data().db_pool, guild_id.get())
+                    .await
+                    .unwrap_or_default();
+            if ids.is_empty() {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(&lang.eavesdrop_exclude_none)
+                        .ephemeral(true),
+                )
+                .await?;
+            } else {
+                let list = ids
+                    .iter()
+                    .map(|id| format!("<#{}>", id))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let embed = serenity::CreateEmbed::new()
+                    .title(&lang.eavesdrop_exclude_list_title)
+                    .color(0x5865F2)
+                    .description(list);
+                ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+                    .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Manage your temporary voice room (owner or server admin).
+#[poise::command(slash_command, user_cooldown = 2)]
+async fn tempvoice(
+    ctx: Context<'_>,
+    #[description = "Azione: rename, lock, unlock, limit, kick, delete"] action: String,
+    #[description = "Nuovo nome della stanza (per rename)"] name: Option<String>,
+    #[description = "Limite utenti 0-99 (per limit)"] limit: Option<u16>,
+    #[description = "Utente da espellere (per kick)"] user: Option<serenity::User>,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+    let Some(channel_id) = ctx.guild().and_then(|g| {
+        g.voice_states
+            .get(&ctx.author().id)
+            .and_then(|vs| vs.channel_id)
+    }) else {
+        reply_error(ctx, lang.temp_voice_not_in_room.clone()).await;
+        return Ok(());
+    };
+    let Some(info) = auto_join::temp_voice_channel_info(channel_id.get()) else {
+        reply_error(ctx, lang.temp_voice_not_in_room.clone()).await;
+        return Ok(());
+    };
+    if info.guild_id != guild_id.get() {
+        reply_error(ctx, lang.temp_voice_not_in_room.clone()).await;
+        return Ok(());
+    }
+    let is_admin = is_server_admin(ctx, guild_id).await;
+    if info.owner_id != ctx.author().id.get() && !is_admin {
+        reply_error(ctx, lang.temp_voice_owner_only.clone()).await;
+        return Ok(());
+    }
+
+    let action = action.trim().to_lowercase();
+    let result: Result<String, String> = match action.as_str() {
+        "rename" => {
+            if !bot_has_guild_permissions(
+                ctx.serenity_context(),
+                guild_id,
+                serenity::Permissions::MANAGE_CHANNELS,
+            )
+            .await
+            {
+                Err(lang.member_missing_permissions.clone())
+            } else {
+                let new_name = name.unwrap_or_default().trim().to_string();
+                if new_name.is_empty() || new_name.chars().count() > 90 {
+                    Err(lang.temp_voice_name_too_long.clone())
+                } else {
+                    let edit =
+                        serenity::builder::EditChannel::new().name(format!("🔊 {}", new_name));
+                    match channel_id.edit(ctx.http(), edit).await {
+                        Ok(_) => Ok(lang.temp_voice_renamed.replacen("{}", &new_name, 1)),
+                        Err(e) => Err(lang.member_action_failed.replacen("{}", &e.to_string(), 1)),
+                    }
+                }
+            }
+        }
+        "lock" | "unlock" => {
+            if !bot_has_guild_permissions(
+                ctx.serenity_context(),
+                guild_id,
+                serenity::Permissions::MANAGE_CHANNELS,
+            )
+            .await
+            {
+                Err(lang.member_missing_permissions.clone())
+            } else {
+                use serenity::model::channel::PermissionOverwrite;
+                use serenity::model::channel::PermissionOverwriteType;
+                let overwrites = if action == "lock" {
+                    vec![
+                        PermissionOverwrite {
+                            allow: serenity::Permissions::empty(),
+                            deny: serenity::Permissions::CONNECT,
+                            kind: PermissionOverwriteType::Role(serenity::RoleId::new(
+                                guild_id.get(),
+                            )),
+                        },
+                        PermissionOverwrite {
+                            allow: serenity::Permissions::CONNECT
+                                | serenity::Permissions::VIEW_CHANNEL,
+                            deny: serenity::Permissions::empty(),
+                            kind: PermissionOverwriteType::Member(serenity::UserId::new(
+                                info.owner_id,
+                            )),
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                };
+                let edit = serenity::builder::EditChannel::new().permissions(overwrites);
+                match channel_id.edit(ctx.http(), edit).await {
+                    Ok(_) => Ok(if action == "lock" {
+                        lang.temp_voice_locked.clone()
+                    } else {
+                        lang.temp_voice_unlocked.clone()
+                    }),
+                    Err(e) => Err(lang.member_action_failed.replacen("{}", &e.to_string(), 1)),
+                }
+            }
+        }
+        "limit" => {
+            if !bot_has_guild_permissions(
+                ctx.serenity_context(),
+                guild_id,
+                serenity::Permissions::MANAGE_CHANNELS,
+            )
+            .await
+            {
+                Err(lang.member_missing_permissions.clone())
+            } else {
+                let value = limit.unwrap_or(0).min(99);
+                let edit = serenity::builder::EditChannel::new().user_limit(u32::from(value));
+                match channel_id.edit(ctx.http(), edit).await {
+                    Ok(_) => Ok(lang
+                        .temp_voice_limit_set
+                        .replacen("{}", &value.to_string(), 1)),
+                    Err(e) => Err(lang.member_action_failed.replacen("{}", &e.to_string(), 1)),
+                }
+            }
+        }
+        "kick" => {
+            if !bot_has_guild_permissions(
+                ctx.serenity_context(),
+                guild_id,
+                serenity::Permissions::MOVE_MEMBERS,
+            )
+            .await
+            {
+                Err(lang.member_missing_permissions.clone())
+            } else {
+                match user {
+                    Some(target) if target.id.get() != info.owner_id => {
+                        let in_room = ctx.cache().guild(guild_id).and_then(|g| {
+                            g.voice_states.get(&target.id).and_then(|vs| vs.channel_id)
+                        }) == Some(channel_id);
+                        if !in_room {
+                            Err(lang.member_not_in_voice.clone())
+                        } else if hierarchy_blocked(ctx, guild_id, target.id).await? {
+                            return Ok(());
+                        } else {
+                            let edit = serenity::builder::EditMember::new().disconnect_member();
+                            match ctx
+                                .http()
+                                .edit_member(guild_id, target.id, &edit, Some("Temp voice kick"))
+                                .await
+                            {
+                                Ok(_) => Ok(lang.temp_voice_kicked.replacen(
+                                    "{}",
+                                    &target.mention().to_string(),
+                                    1,
+                                )),
+                                Err(e) => {
+                                    Err(lang.member_action_failed.replacen("{}", &e.to_string(), 1))
+                                }
+                            }
+                        }
+                    }
+                    _ => Err(lang.temp_voice_usage.clone()),
+                }
+            }
+        }
+        "delete" => {
+            if !bot_has_guild_permissions(
+                ctx.serenity_context(),
+                guild_id,
+                serenity::Permissions::MANAGE_CHANNELS,
+            )
+            .await
+            {
+                Err(lang.member_missing_permissions.clone())
+            } else {
+                auto_join::unregister_temp_voice_channel(channel_id.get());
+                if let Err(e) =
+                    database::delete_temp_voice_channel(&ctx.data().db_pool, channel_id.get()).await
+                {
+                    log::warn!("tempvoice: failed to delete DB row: {}", e);
+                }
+                match channel_id.delete(ctx.http()).await {
+                    Ok(_) => Ok(lang.temp_voice_deleted.clone()),
+                    Err(e) => Err(lang.member_action_failed.replacen("{}", &e.to_string(), 1)),
+                }
+            }
+        }
+        _ => Err(lang.temp_voice_usage.clone()),
+    };
+
+    let message = match result {
+        Ok(msg) => msg,
+        Err(msg) => msg,
+    };
+    ctx.send(
+        poise::CreateReply::default()
+            .content(message)
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Restart bot.
@@ -4862,19 +5234,19 @@ struct RenameUserModal {
     nickname: Option<String>,
 }
 
-/// Compute the bot's effective guild permissions from cache, falling back to
-/// a REST member+roles lookup when the cache lacks its member entry.
-async fn bot_has_guild_permissions(
+/// Compute a guild member's effective permissions from cache, falling back to
+/// REST lookups when the cache lacks the guild or member entry.
+async fn member_has_guild_permissions(
     ctx: &serenity::Context,
     guild_id: serenity::GuildId,
+    user_id: serenity::UserId,
     required: serenity::Permissions,
 ) -> bool {
-    let bot_id = ctx.cache.current_user().id;
     if let Some(guild) = ctx.cache.guild(guild_id) {
-        if guild.owner_id == bot_id {
+        if guild.owner_id == user_id {
             return true;
         }
-        if let Some(member) = guild.members.get(&bot_id) {
+        if let Some(member) = guild.members.get(&user_id) {
             if let Some(p) = member.permissions {
                 if p.administrator() || p.contains(required) {
                     return true;
@@ -4895,7 +5267,12 @@ async fn bot_has_guild_permissions(
             return perms.administrator() || perms.contains(required);
         }
     }
-    match ctx.http.get_member(guild_id, bot_id).await {
+    match ctx.http.get_guild(guild_id).await {
+        Ok(guild) if guild.owner_id == user_id => return true,
+        Ok(_) => {}
+        Err(e) => log::warn!("member_has_guild_permissions: guild lookup failed: {}", e),
+    }
+    match ctx.http.get_member(guild_id, user_id).await {
         Ok(member) => {
             if let Some(p) = member.permissions {
                 if p.administrator() || p.contains(required) {
@@ -4917,16 +5294,37 @@ async fn bot_has_guild_permissions(
                         })
                 }
                 Err(e) => {
-                    log::warn!("bot_has_guild_permissions: role lookup failed: {}", e);
+                    log::warn!("member_has_guild_permissions: role lookup failed: {}", e);
                     false
                 }
             }
         }
         Err(e) => {
-            log::warn!("bot_has_guild_permissions: member lookup failed: {}", e);
+            log::warn!("member_has_guild_permissions: member lookup failed: {}", e);
             false
         }
     }
+}
+
+/// Compute the bot's effective guild permissions from cache, falling back to
+/// a REST member+roles lookup when the cache lacks its member entry.
+async fn bot_has_guild_permissions(
+    ctx: &serenity::Context,
+    guild_id: serenity::GuildId,
+    required: serenity::Permissions,
+) -> bool {
+    let bot_id = { ctx.cache.current_user().id };
+    member_has_guild_permissions(ctx, guild_id, bot_id, required).await
+}
+
+/// Whether the invoker has the required guild permission (owner and
+/// administrators always pass).
+async fn author_has_guild_permission(
+    ctx: Context<'_>,
+    guild_id: serenity::GuildId,
+    required: serenity::Permissions,
+) -> bool {
+    member_has_guild_permissions(ctx.serenity_context(), guild_id, ctx.author().id, required).await
 }
 
 /// Highest role position among a member's roles (including @everyone).
@@ -5203,6 +5601,15 @@ async fn nickname(
         .await?;
         return Ok(());
     }
+    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MANAGE_NICKNAMES).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.moderator_missing_permissions)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
     if hierarchy_blocked(ctx, guild_id, user.id).await? {
         return Ok(());
     }
@@ -5251,6 +5658,22 @@ async fn rename_user(
         ctx.send(
             poise::CreateReply::default()
                 .content(&lang.member_missing_permissions)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if !member_has_guild_permissions(
+        ctx.serenity_context(),
+        guild_id,
+        ctx.author().id,
+        serenity::Permissions::MANAGE_NICKNAMES,
+    )
+    .await
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.moderator_missing_permissions)
                 .ephemeral(true),
         )
         .await?;
@@ -5341,6 +5764,15 @@ async fn move_user(
         .await?;
         return Ok(());
     }
+    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.moderator_missing_permissions)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
     if hierarchy_blocked(ctx, guild_id, user.id).await? {
         return Ok(());
     }
@@ -5385,6 +5817,15 @@ async fn move_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<(), Er
         ctx.send(
             poise::CreateReply::default()
                 .content(&lang.member_missing_permissions)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&lang.moderator_missing_permissions)
                 .ephemeral(true),
         )
         .await?;
@@ -5542,6 +5983,15 @@ async fn disconnect_user(
         .await?;
         return Ok(());
     }
+    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.moderator_missing_permissions)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
     if hierarchy_blocked(ctx, guild_id, user.id).await? {
         return Ok(());
     }
@@ -5590,6 +6040,15 @@ async fn disconnect_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<
         .await?;
         return Ok(());
     }
+    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(&ctx.data().lang.moderator_missing_permissions)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
     if hierarchy_blocked(ctx, guild_id, user.id).await? {
         return Ok(());
     }
@@ -5602,6 +6061,681 @@ async fn disconnect_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<
             .ephemeral(true),
     )
     .await?;
+    Ok(())
+}
+
+/// Move all members from one voice channel to another (requires confirmation).
+#[poise::command(slash_command, rename = "move-all", user_cooldown = 5)]
+async fn move_all(
+    ctx: Context<'_>,
+    #[description = "Canale vocale di partenza"]
+    #[channel_types("Voice")]
+    from: serenity::GuildChannel,
+    #[description = "Canale vocale di destinazione"]
+    #[channel_types("Voice")]
+    to: serenity::GuildChannel,
+    #[description = "Conferma l'operazione (true per eseguire)"] confirm: Option<bool>,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+    log::info!(
+        "[GUILDID : {}] move-all invoked by user {} from {} to {} (confirm: {:?})",
+        guild_id,
+        ctx.author().id,
+        from.id,
+        to.id,
+        confirm
+    );
+    if from.id == to.id {
+        reply_error(ctx, lang.move_all_same_channel.clone()).await;
+        return Ok(());
+    }
+    if !bot_has_guild_permissions(
+        ctx.serenity_context(),
+        guild_id,
+        serenity::Permissions::MOVE_MEMBERS,
+    )
+    .await
+    {
+        reply_error(ctx, lang.member_missing_permissions.clone()).await;
+        return Ok(());
+    }
+    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
+        reply_error(ctx, lang.moderator_missing_permissions.clone()).await;
+        return Ok(());
+    }
+
+    let bot_id = ctx.cache().current_user().id;
+    let targets: Option<Vec<serenity::UserId>> = ctx.guild().map(|guild| {
+        guild
+            .voice_states
+            .values()
+            .filter(|vs| vs.channel_id == Some(from.id) && vs.user_id != bot_id)
+            .map(|vs| vs.user_id)
+            .collect()
+    });
+    let Some(targets) = targets else {
+        reply_error(ctx, lang.guild_not_found.clone()).await;
+        return Ok(());
+    };
+    if targets.is_empty() {
+        reply_error(
+            ctx,
+            lang.move_all_empty
+                .replacen("{}", &format!("<#{}>", from.id), 1),
+        )
+        .await;
+        return Ok(());
+    }
+    if confirm != Some(true) {
+        let msg = lang
+            .move_all_confirm_needed
+            .replacen("{}", &targets.len().to_string(), 1)
+            .replacen("{}", &format!("<#{}>", from.id), 1)
+            .replacen("{}", &format!("<#{}>", to.id), 1);
+        reply_error(ctx, msg).await;
+        return Ok(());
+    }
+
+    ctx.defer_ephemeral().await?;
+    let mut moved = 0usize;
+    let mut skipped = 0usize;
+    for (index, target_id) in targets.into_iter().enumerate() {
+        if index > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        if bot_outranks_member(ctx.serenity_context(), guild_id, target_id).await == Some(false) {
+            skipped += 1;
+            log::info!(
+                "move-all: skipping {} in guild {} (hierarchy)",
+                target_id,
+                guild_id
+            );
+            continue;
+        }
+        let edit = serenity::builder::EditMember::new().voice_channel(to.id);
+        match ctx
+            .http()
+            .edit_member(guild_id, target_id, &edit, Some("Mass voice move"))
+            .await
+        {
+            Ok(_) => moved += 1,
+            Err(e) => {
+                skipped += 1;
+                log::warn!(
+                    "move-all: failed to move {} to {} in guild {}: {}",
+                    target_id,
+                    to.id,
+                    guild_id,
+                    e
+                );
+            }
+        }
+    }
+    log::info!(
+        "[GUILDID : {}] move-all by user {}: moved {} skipped {} from {} to {}",
+        guild_id,
+        ctx.author().id,
+        moved,
+        skipped,
+        from.id,
+        to.id
+    );
+    let message = if moved == 0 {
+        lang.move_all_no_one_moved
+            .replacen("{}", &format!("<#{}>", from.id), 1)
+            .replacen("{}", &format!("<#{}>", to.id), 1)
+    } else {
+        lang.move_all_done
+            .replacen("{}", &moved.to_string(), 1)
+            .replacen("{}", &format!("<#{}>", from.id), 1)
+            .replacen("{}", &format!("<#{}>", to.id), 1)
+            .replacen("{}", &skipped.to_string(), 1)
+    };
+    ctx.send(
+        poise::CreateReply::default()
+            .content(message)
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Server-mute or unmute a member in voice (optional duration).
+#[poise::command(slash_command, rename = "voicemute", user_cooldown = 2)]
+async fn voicemute(
+    ctx: Context<'_>,
+    #[description = "Utente da silenziare"] user: serenity::User,
+    #[description = "true per silenziare, false per riattivare (default: true)"] enabled: Option<
+        bool,
+    >,
+    #[description = "Durata opzionale in minuti (1-1440)"] minutes: Option<u64>,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+    let enabled = enabled.unwrap_or(true);
+    log::info!(
+        "[GUILDID : {}] voicemute invoked by user {} on {} (enabled: {}, minutes: {:?})",
+        guild_id,
+        ctx.author().id,
+        user.id,
+        enabled,
+        minutes
+    );
+    if let Some(m) = minutes {
+        if !(1..=1440).contains(&m) {
+            reply_error(ctx, lang.temp_action_invalid_minutes.clone()).await;
+            return Ok(());
+        }
+    }
+    if !bot_has_guild_permissions(
+        ctx.serenity_context(),
+        guild_id,
+        serenity::Permissions::MUTE_MEMBERS,
+    )
+    .await
+    {
+        reply_error(ctx, lang.member_missing_permissions.clone()).await;
+        return Ok(());
+    }
+    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MUTE_MEMBERS).await {
+        reply_error(ctx, lang.moderator_missing_mute_permissions.clone()).await;
+        return Ok(());
+    }
+    if hierarchy_blocked(ctx, guild_id, user.id).await? {
+        return Ok(());
+    }
+    let in_voice = ctx
+        .guild()
+        .and_then(|guild| {
+            guild
+                .voice_states
+                .get(&user.id)
+                .and_then(|vs| vs.channel_id)
+        })
+        .is_some();
+    if !in_voice {
+        reply_error(ctx, lang.member_not_in_voice.clone()).await;
+        return Ok(());
+    }
+    let edit = serenity::builder::EditMember::new().mute(enabled);
+    let reason = if enabled {
+        "Voice mute"
+    } else {
+        "Voice unmute"
+    };
+    if let Err(e) = ctx
+        .http()
+        .edit_member(guild_id, user.id, &edit, Some(reason))
+        .await
+    {
+        log::error!(
+            "voicemute: failed to update {} in guild {}: {}",
+            user.id,
+            guild_id,
+            e
+        );
+        reply_error(ctx, member_action_error(lang, &e)).await;
+        return Ok(());
+    }
+    let generation = bump_voice_action_generation(guild_id.get(), user.id.get(), VOICE_ACTION_MUTE);
+    let mut message = if enabled {
+        lang.member_muted
+            .replacen("{}", &user.mention().to_string(), 1)
+    } else {
+        lang.member_unmuted
+            .replacen("{}", &user.mention().to_string(), 1)
+    };
+    if enabled {
+        if let Some(m) = minutes {
+            message.push_str(&lang.temp_minutes_suffix.replacen("{}", &m.to_string(), 1));
+            let http = ctx.serenity_context().http.clone();
+            let target_id = user.id;
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(m * 60)).await;
+                if !voice_action_generation_is_current(
+                    guild_id.get(),
+                    target_id.get(),
+                    VOICE_ACTION_MUTE,
+                    generation,
+                ) {
+                    return;
+                }
+                let edit = serenity::builder::EditMember::new().mute(false);
+                match http
+                    .edit_member(
+                        guild_id,
+                        target_id,
+                        &edit,
+                        Some("Temporary voice mute expired"),
+                    )
+                    .await
+                {
+                    Ok(_) => log::info!(
+                        "voicemute: temporary mute expired for {} in guild {}",
+                        target_id,
+                        guild_id
+                    ),
+                    Err(e) => log::warn!(
+                        "voicemute: failed to expire mute for {} in guild {}: {}",
+                        target_id,
+                        guild_id,
+                        e
+                    ),
+                }
+            });
+        }
+    }
+    ctx.send(
+        poise::CreateReply::default()
+            .content(message)
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Server-deafen or undeafen a member in voice (optional duration).
+#[poise::command(slash_command, rename = "voicedeaf", user_cooldown = 2)]
+async fn voicedeaf(
+    ctx: Context<'_>,
+    #[description = "Utente da disattivare"] user: serenity::User,
+    #[description = "true per disattivare l'ascolto, false per riattivarlo (default: true)"]
+    enabled: Option<bool>,
+    #[description = "Durata opzionale in minuti (1-1440)"] minutes: Option<u64>,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+    let enabled = enabled.unwrap_or(true);
+    log::info!(
+        "[GUILDID : {}] voicedeaf invoked by user {} on {} (enabled: {}, minutes: {:?})",
+        guild_id,
+        ctx.author().id,
+        user.id,
+        enabled,
+        minutes
+    );
+    if let Some(m) = minutes {
+        if !(1..=1440).contains(&m) {
+            reply_error(ctx, lang.temp_action_invalid_minutes.clone()).await;
+            return Ok(());
+        }
+    }
+    if !bot_has_guild_permissions(
+        ctx.serenity_context(),
+        guild_id,
+        serenity::Permissions::DEAFEN_MEMBERS,
+    )
+    .await
+    {
+        reply_error(ctx, lang.member_missing_permissions.clone()).await;
+        return Ok(());
+    }
+    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::DEAFEN_MEMBERS).await {
+        reply_error(ctx, lang.moderator_missing_mute_permissions.clone()).await;
+        return Ok(());
+    }
+    if hierarchy_blocked(ctx, guild_id, user.id).await? {
+        return Ok(());
+    }
+    let in_voice = ctx
+        .guild()
+        .and_then(|guild| {
+            guild
+                .voice_states
+                .get(&user.id)
+                .and_then(|vs| vs.channel_id)
+        })
+        .is_some();
+    if !in_voice {
+        reply_error(ctx, lang.member_not_in_voice.clone()).await;
+        return Ok(());
+    }
+    let edit = serenity::builder::EditMember::new().deafen(enabled);
+    let reason = if enabled {
+        "Voice deafen"
+    } else {
+        "Voice undeafen"
+    };
+    if let Err(e) = ctx
+        .http()
+        .edit_member(guild_id, user.id, &edit, Some(reason))
+        .await
+    {
+        log::error!(
+            "voicedeaf: failed to update {} in guild {}: {}",
+            user.id,
+            guild_id,
+            e
+        );
+        reply_error(ctx, member_action_error(lang, &e)).await;
+        return Ok(());
+    }
+    let generation = bump_voice_action_generation(guild_id.get(), user.id.get(), VOICE_ACTION_DEAF);
+    let mut message = if enabled {
+        lang.member_deafened
+            .replacen("{}", &user.mention().to_string(), 1)
+    } else {
+        lang.member_undeafened
+            .replacen("{}", &user.mention().to_string(), 1)
+    };
+    if enabled {
+        if let Some(m) = minutes {
+            message.push_str(&lang.temp_minutes_suffix.replacen("{}", &m.to_string(), 1));
+            let http = ctx.serenity_context().http.clone();
+            let target_id = user.id;
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(m * 60)).await;
+                if !voice_action_generation_is_current(
+                    guild_id.get(),
+                    target_id.get(),
+                    VOICE_ACTION_DEAF,
+                    generation,
+                ) {
+                    return;
+                }
+                let edit = serenity::builder::EditMember::new().deafen(false);
+                match http
+                    .edit_member(
+                        guild_id,
+                        target_id,
+                        &edit,
+                        Some("Temporary voice deafen expired"),
+                    )
+                    .await
+                {
+                    Ok(_) => log::info!(
+                        "voicedeaf: temporary deafen expired for {} in guild {}",
+                        target_id,
+                        guild_id
+                    ),
+                    Err(e) => log::warn!(
+                        "voicedeaf: failed to expire deafen for {} in guild {}: {}",
+                        target_id,
+                        guild_id,
+                        e
+                    ),
+                }
+            });
+        }
+    }
+    ctx.send(
+        poise::CreateReply::default()
+            .content(message)
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Move the bot to a voice channel, or back to the previous one.
+#[poise::command(slash_command, rename = "movebot", user_cooldown = 3)]
+async fn movebot(
+    ctx: Context<'_>,
+    #[description = "Canale vocale di destinazione (omesso = torna al precedente)"]
+    #[channel_types("Voice")]
+    channel: Option<serenity::GuildChannel>,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+    log::info!(
+        "[GUILDID : {}] movebot invoked by user {} (target: {:?})",
+        guild_id,
+        ctx.author().id,
+        channel.as_ref().map(|c| c.id)
+    );
+    if !bot_has_guild_permissions(
+        ctx.serenity_context(),
+        guild_id,
+        serenity::Permissions::MOVE_MEMBERS,
+    )
+    .await
+    {
+        reply_error(ctx, lang.member_missing_permissions.clone()).await;
+        return Ok(());
+    }
+    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
+        reply_error(ctx, lang.moderator_missing_permissions.clone()).await;
+        return Ok(());
+    }
+
+    let bot_id = ctx.cache().current_user().id;
+    let current = ctx
+        .guild()
+        .and_then(|guild| guild.voice_states.get(&bot_id).and_then(|vs| vs.channel_id));
+
+    let (target_id, target_label, is_return) = match channel {
+        Some(ch) => {
+            if current == Some(ch.id) {
+                reply_error(
+                    ctx,
+                    lang.movebot_already_there
+                        .replacen("{}", &format!("<#{}>", ch.id), 1),
+                )
+                .await;
+                return Ok(());
+            }
+            if let Some(previous) = current {
+                PREVIOUS_BOT_CHANNEL
+                    .lock()
+                    .unwrap()
+                    .insert(guild_id.get(), previous.get());
+            }
+            (ch.id, format!("<#{}>", ch.id), false)
+        }
+        None => {
+            let Some(previous) = PREVIOUS_BOT_CHANNEL.lock().unwrap().remove(&guild_id.get())
+            else {
+                reply_error(ctx, lang.movebot_no_previous.clone()).await;
+                return Ok(());
+            };
+            let previous_channel_id = ctx.guild().and_then(|guild| {
+                guild
+                    .channels
+                    .get(&serenity::ChannelId::new(previous))
+                    .filter(|ch| ch.kind == serenity::ChannelType::Voice)
+                    .map(|ch| ch.id)
+            });
+            let Some(previous_channel_id) = previous_channel_id else {
+                reply_error(ctx, lang.member_invalid_voice_channel.clone()).await;
+                return Ok(());
+            };
+            (
+                previous_channel_id,
+                format!("<#{}>", previous_channel_id),
+                true,
+            )
+        }
+    };
+
+    let edit = serenity::builder::EditMember::new().voice_channel(target_id);
+    let reason = if is_return {
+        "Return bot to previous voice channel"
+    } else {
+        "Move bot to voice channel"
+    };
+    match ctx
+        .http()
+        .edit_member(guild_id, bot_id, &edit, Some(reason))
+        .await
+    {
+        Ok(_) => {
+            let message = if is_return {
+                lang.movebot_returned.replacen("{}", &target_label, 1)
+            } else {
+                lang.movebot_moved.replacen("{}", &target_label, 1)
+            };
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(message)
+                    .ephemeral(true),
+            )
+            .await?;
+        }
+        Err(e) => {
+            log::error!(
+                "movebot: failed to move bot to {} in guild {}: {}",
+                target_id,
+                guild_id,
+                e
+            );
+            reply_error(ctx, member_action_error(lang, &e)).await;
+        }
+    }
+    Ok(())
+}
+
+/// Temporarily rename a guild member, restoring the old nickname on expiry.
+#[poise::command(slash_command, rename = "tempnick", user_cooldown = 3)]
+async fn tempnick(
+    ctx: Context<'_>,
+    #[description = "Utente da rinominare temporaneamente"] user: serenity::User,
+    #[description = "Nickname temporaneo (1-32 caratteri)"]
+    #[max_length = 32]
+    nickname: String,
+    #[description = "Durata in minuti (1-1440)"] minutes: u64,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        reply_error(ctx, ctx.data().lang.guild_not_found.clone()).await;
+        return Ok(());
+    };
+    let lang = &ctx.data().lang;
+    log::info!(
+        "[GUILDID : {}] tempnick invoked by user {} on {} for {} minutes",
+        guild_id,
+        ctx.author().id,
+        user.id,
+        minutes
+    );
+    let trimmed = nickname.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 32 {
+        reply_error(ctx, lang.temp_nickname_invalid.clone()).await;
+        return Ok(());
+    }
+    if !(1..=1440).contains(&minutes) {
+        reply_error(ctx, lang.temp_action_invalid_minutes.clone()).await;
+        return Ok(());
+    }
+    if !bot_has_guild_permissions(
+        ctx.serenity_context(),
+        guild_id,
+        serenity::Permissions::MANAGE_NICKNAMES,
+    )
+    .await
+    {
+        reply_error(ctx, lang.member_missing_permissions.clone()).await;
+        return Ok(());
+    }
+    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MANAGE_NICKNAMES).await {
+        reply_error(ctx, lang.moderator_missing_permissions.clone()).await;
+        return Ok(());
+    }
+    if hierarchy_blocked(ctx, guild_id, user.id).await? {
+        return Ok(());
+    }
+    let original = match ctx.http().get_member(guild_id, user.id).await {
+        Ok(member) => member.nick,
+        Err(e) => {
+            log::warn!(
+                "tempnick: member {} lookup failed in guild {}: {}",
+                user.id,
+                guild_id,
+                e
+            );
+            reply_error(ctx, lang.member_not_found.clone()).await;
+            return Ok(());
+        }
+    };
+    let edit = serenity::builder::EditMember::new().nickname(trimmed);
+    match ctx
+        .http()
+        .edit_member(guild_id, user.id, &edit, Some("Temporary nickname"))
+        .await
+    {
+        Ok(_) => {
+            let temp_nick = trimmed.to_string();
+            let http = ctx.serenity_context().http.clone();
+            let target_id = user.id;
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(minutes * 60)).await;
+                match http.get_member(guild_id, target_id).await {
+                    Ok(member) => {
+                        let current = member.nick.clone().unwrap_or_default();
+                        if current != temp_nick {
+                            log::info!(
+                                "tempnick: nickname for {} was changed manually, skipping restore",
+                                target_id
+                            );
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "tempnick: failed to fetch {} before restore in guild {}: {}",
+                            target_id,
+                            guild_id,
+                            e
+                        );
+                    }
+                }
+                let restore = original.unwrap_or_default();
+                let edit = serenity::builder::EditMember::new().nickname(restore);
+                match http
+                    .edit_member(
+                        guild_id,
+                        target_id,
+                        &edit,
+                        Some("Temporary nickname expired"),
+                    )
+                    .await
+                {
+                    Ok(_) => log::info!(
+                        "tempnick: restored nickname for {} in guild {}",
+                        target_id,
+                        guild_id
+                    ),
+                    Err(e) => log::warn!(
+                        "tempnick: failed to restore nickname for {} in guild {}: {}",
+                        target_id,
+                        guild_id,
+                        e
+                    ),
+                }
+            });
+            let message = lang
+                .temp_nickname_done
+                .replacen("{}", &user.mention().to_string(), 1)
+                .replacen("{}", trimmed, 1)
+                .replacen("{}", &minutes.to_string(), 1);
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(message)
+                    .ephemeral(true),
+            )
+            .await?;
+        }
+        Err(e) => {
+            log::error!(
+                "tempnick: failed to rename {} in guild {}: {}",
+                user.id,
+                guild_id,
+                e
+            );
+            reply_error(ctx, member_action_error(lang, &e)).await;
+        }
+    }
     Ok(())
 }
 
@@ -7695,11 +8829,12 @@ async fn settings(
     } else {
         ctx.data().lang.status_inactive.clone()
     };
-    let eavesdrop = match voice_eavesdrop::is_enabled().await {
-        Some(true) => ctx.data().lang.status_active.clone(),
-        Some(false) => ctx.data().lang.status_inactive.clone(),
-        None => ctx.data().lang.status_not_initialized.clone(),
-    };
+    let eavesdrop =
+        match voice_eavesdrop::is_enabled_for_guild(&ctx.data().db_pool, guild_id.get()).await {
+            Ok(true) => ctx.data().lang.status_active.clone(),
+            Ok(false) => ctx.data().lang.status_inactive.clone(),
+            Err(_) => ctx.data().lang.status_not_initialized.clone(),
+        };
     let embed = serenity::CreateEmbed::new()
         .title(&ctx.data().lang.settings_title)
         .color(0x5865F2)
@@ -7954,7 +9089,7 @@ async fn main() {
             // CacheReady/GuildCreate handlers below; none are registered
             // globally. /clone carries default_member_permissions=ADMINISTRATOR
             // and its own single owner gate (is_clone_owner).
-            commands: vec![join(), leave(), stop(), speak(), random(), ask(), translate(), volume(), audio(), soundboard(), restart(), rename(), avatar(), help(), stats(), ping(), health(), joke(), disable(), enable(), createvoice(), myvoices(), deletevoice(), clone(), nickname(), rename_user(), move_user(), move_user_menu(), disconnect_user(), disconnect_user_menu(), allow(), deny(), access_list(), eavesdrop(), queue(), queue_remove(), queue_clear(), queue_shuffle(), skip(), pause(), resume(), nowplaying(), loop_mode(), play_url(), play_next(), userinfo(), serverinfo(), reset_chat(), settings()],
+            commands: vec![join(), leave(), stop(), speak(), random(), ask(), translate(), volume(), audio(), soundboard(), restart(), rename(), avatar(), help(), stats(), ping(), health(), joke(), disable(), enable(), createvoice(), myvoices(), deletevoice(), clone(), nickname(), rename_user(), move_user(), move_user_menu(), move_all(), disconnect_user(), disconnect_user_menu(), voicemute(), voicedeaf(), movebot(), tempnick(), allow(), deny(), access_list(), eavesdrop(), eavesdrop_exclude(), tempvoice(), queue(), queue_remove(), queue_clear(), queue_shuffle(), skip(), pause(), resume(), nowplaying(), loop_mode(), play_url(), play_next(), userinfo(), serverinfo(), reset_chat(), settings()],
             command_check: Some(|ctx| Box::pin(command_check(ctx))),
             pre_command: |ctx| {
                 Box::pin(async move {
@@ -8060,6 +9195,13 @@ async fn main() {
                                 log::error!("Failed to sync commands for guild {}: {}", guild_id, e);
                             }
                         }
+                        // Restore persisted temporary voice rooms and clean up
+                        // abandoned ones now that the guild cache is ready.
+                        let cleanup_ctx = ctx.clone();
+                        let cleanup_pool = data.db_pool.clone();
+                        tokio::spawn(async move {
+                            auto_join::cleanup_temp_voice_on_startup(cleanup_ctx, cleanup_pool).await;
+                        });
                     }
                     // Sync commands when the bot joins a new guild
                     if let serenity::FullEvent::GuildCreate { guild, .. } = event {
@@ -8084,7 +9226,12 @@ async fn main() {
                             );
                         }
                         if auto_join::temp_voice_lobby().is_some() {
-                            auto_join::spawn_temp_voice_update(ctx.clone(), old.clone(), new.clone());
+                            auto_join::spawn_temp_voice_update(
+                                ctx.clone(),
+                                old.clone(),
+                                new.clone(),
+                                data.db_pool.clone(),
+                            );
                         }
                     }
                     if let serenity::FullEvent::InteractionCreate { interaction: serenity::Interaction::Component(component) } = event {
@@ -8160,7 +9307,13 @@ async fn main() {
                                         .field("🔀 /queue-shuffle", "Mescola la coda", false)
                                         .field("🔁 /loop", "Imposta il loop: off, track o queue", false)
                                         .field("↔️ /move", &lang.help_move_desc, false)
-                                        .field("🔌 /disconnect", &lang.help_disconnect_desc, false),
+                                        .field("↔️ /move-all", &lang.help_move_all_desc, false)
+                                        .field("🔌 /disconnect", &lang.help_disconnect_desc, false)
+                                        .field("🔇 /voicemute", &lang.help_voicemute_desc, false)
+                                        .field("🔇 /voicedeaf", &lang.help_voicedeaf_desc, false)
+                                        .field("🤖 /movebot", &lang.help_movebot_desc, false)
+                                        .field("🏷️ /tempnick", &lang.help_tempnick_desc, false)
+                                        .field("🏠 /tempvoice", &lang.help_tempvoice_desc, false),
                                     "ai" => serenity::CreateEmbed::new()
                                         .title(&lang.help_title)
                                         .color(0x99AAB5)
@@ -8177,7 +9330,12 @@ async fn main() {
                                         .field("✏️ /rename", &lang.help_rename_desc, false)
                                         .field("🏷️ /nickname", &lang.help_nickname_desc, false)
                                         .field("↔️ /move", &lang.help_move_desc, false)
+                                        .field("↔️ /move-all", &lang.help_move_all_desc, false)
                                         .field("🔌 /disconnect", &lang.help_disconnect_desc, false)
+                                        .field("🔇 /voicemute", &lang.help_voicemute_desc, false)
+                                        .field("🔇 /voicedeaf", &lang.help_voicedeaf_desc, false)
+                                        .field("🤖 /movebot", &lang.help_movebot_desc, false)
+                                        .field("🏷️ /tempnick", &lang.help_tempnick_desc, false)
                                         .field("✅ /allow", &lang.help_allow_desc, false)
                                         .field("⛔ /deny", &lang.help_deny_desc, false)
                                         .field("🔐 /access-list", "Mostra utenti e ruoli autorizzati", false)
@@ -8187,7 +9345,8 @@ async fn main() {
                                         .field("🧹 /reset-chat", "Cancella la memoria della conversazione del server", false)
                                         .field("🖼️ /avatar", &lang.help_avatar_desc, false)
                                         .field("🔇 /disable", &lang.eavesdrop_disabled_desc, false)
-                                        .field("🔊 /enable", &lang.eavesdrop_enabled_desc, false),
+                                        .field("🔊 /enable", &lang.eavesdrop_enabled_desc, false)
+                                        .field("🚫 /eavesdrop-exclude", &lang.help_eavesdrop_exclude_desc, false),
                                     "all" => serenity::CreateEmbed::new()
                                         .title(&lang.help_title)
                                         .color(0x57F287)
@@ -8225,7 +9384,12 @@ async fn main() {
                                         .field("✏️ /rename", &lang.help_rename_desc, false)
                                         .field("🏷️ /nickname", &lang.help_nickname_desc, false)
                                         .field("↔️ /move", &lang.help_move_desc, false)
+                                        .field("↔️ /move-all", &lang.help_move_all_desc, false)
                                         .field("🔌 /disconnect", &lang.help_disconnect_desc, false)
+                                        .field("🔇 /voicemute", &lang.help_voicemute_desc, false)
+                                        .field("🔇 /voicedeaf", &lang.help_voicedeaf_desc, false)
+                                        .field("🤖 /movebot", &lang.help_movebot_desc, false)
+                                        .field("🏷️ /tempnick", &lang.help_tempnick_desc, false)
                                         .field("✅ /allow", &lang.help_allow_desc, false)
                                         .field("⛔ /deny", &lang.help_deny_desc, false)
                                         .field("🔐 /access-list", "Mostra utenti e ruoli autorizzati", false)
@@ -8234,7 +9398,8 @@ async fn main() {
                                         .field("🏠 /serverinfo", "Mostra info sul server", false)
                                         .field("🖼️ /avatar", &lang.help_avatar_desc, false)
                                         .field("🔇 /disable", &lang.eavesdrop_disabled_desc, false)
-                                        .field("🔊 /enable", &lang.eavesdrop_enabled_desc, false),
+                                        .field("🔊 /enable", &lang.eavesdrop_enabled_desc, false)
+                                        .field("🚫 /eavesdrop-exclude", &lang.help_eavesdrop_exclude_desc, false),
                                     _ => return Ok(()),
                                 };
                                 component.edit_response(ctx, serenity::EditInteractionResponse::new().embed(embed)).await?;
@@ -8658,6 +9823,28 @@ async fn main() {
                                         serenity::CreateInteractionResponse::Message(
                                             serenity::CreateInteractionResponseMessage::new()
                                                 .content(&data.lang.member_missing_permissions)
+                                                .ephemeral(true),
+                                        ),
+                                    ).await;
+                                    return Ok(());
+                                }
+                                if !member_has_guild_permissions(ctx, guild_id, component.user.id, serenity::Permissions::MOVE_MEMBERS).await {
+                                    let _ = component.create_response(
+                                        ctx,
+                                        serenity::CreateInteractionResponse::Message(
+                                            serenity::CreateInteractionResponseMessage::new()
+                                                .content(&data.lang.moderator_missing_permissions)
+                                                .ephemeral(true),
+                                        ),
+                                    ).await;
+                                    return Ok(());
+                                }
+                                if bot_outranks_member(ctx, guild_id, target_id).await == Some(false) {
+                                    let _ = component.create_response(
+                                        ctx,
+                                        serenity::CreateInteractionResponse::Message(
+                                            serenity::CreateInteractionResponseMessage::new()
+                                                .content(&data.lang.member_hierarchy_error)
                                                 .ephemeral(true),
                                         ),
                                     ).await;
