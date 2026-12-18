@@ -56,8 +56,8 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    // Per-guild settings (currently playback volume). Persisted so a restart
-    // keeps the volume chosen with /volume or /settings.
+    // Per-guild settings (playback volume plus optional feature overrides).
+    // Persisted so a restart keeps the volume chosen with /volume or /settings.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS guild_settings (
             guild_id TEXT PRIMARY KEY,
@@ -67,6 +67,72 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+
+    // Feature overrides added later; NULL means "follow the env/default".
+    let guild_settings_columns: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, type FROM pragma_table_info('guild_settings')")
+            .fetch_all(pool)
+            .await?;
+    let has_guild_column = |column: &str| {
+        guild_settings_columns
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(column))
+    };
+    for (column, ddl) in [
+        (
+            "auto_join",
+            "ALTER TABLE guild_settings ADD COLUMN auto_join INTEGER",
+        ),
+        (
+            "auto_join_welcome",
+            "ALTER TABLE guild_settings ADD COLUMN auto_join_welcome INTEGER",
+        ),
+        (
+            "auto_join_goodbye",
+            "ALTER TABLE guild_settings ADD COLUMN auto_join_goodbye INTEGER",
+        ),
+        (
+            "auto_join_here_i_am",
+            "ALTER TABLE guild_settings ADD COLUMN auto_join_here_i_am INTEGER",
+        ),
+        (
+            "temp_voice_lobby",
+            "ALTER TABLE guild_settings ADD COLUMN temp_voice_lobby TEXT",
+        ),
+        (
+            "language",
+            "ALTER TABLE guild_settings ADD COLUMN language TEXT",
+        ),
+        (
+            "tts_cooldown_secs",
+            "ALTER TABLE guild_settings ADD COLUMN tts_cooldown_secs INTEGER",
+        ),
+        (
+            "llm_cooldown_secs",
+            "ALTER TABLE guild_settings ADD COLUMN llm_cooldown_secs INTEGER",
+        ),
+        (
+            "auto_join_idle_secs",
+            "ALTER TABLE guild_settings ADD COLUMN auto_join_idle_secs INTEGER",
+        ),
+        (
+            "manual_leave_cooldown_secs",
+            "ALTER TABLE guild_settings ADD COLUMN manual_leave_cooldown_secs INTEGER",
+        ),
+        (
+            "eavesdrop_min_secs",
+            "ALTER TABLE guild_settings ADD COLUMN eavesdrop_min_secs INTEGER",
+        ),
+        (
+            "eavesdrop_max_secs",
+            "ALTER TABLE guild_settings ADD COLUMN eavesdrop_max_secs INTEGER",
+        ),
+    ] {
+        if !has_guild_column(column) {
+            log::info!("init_db: adding {} column to guild_settings", column);
+            sqlx::query(ddl).execute(pool).await?;
+        }
+    }
 
     // Persistent /ask conversation history per guild (survives restarts).
     sqlx::query(
@@ -684,6 +750,168 @@ pub async fn set_guild_volume(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Per-guild feature overrides stored in `guild_settings`.
+/// `None` means "use the process-wide env/default value".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GuildSettings {
+    pub auto_join: Option<bool>,
+    pub auto_join_welcome: Option<bool>,
+    pub auto_join_goodbye: Option<bool>,
+    pub auto_join_here_i_am: Option<bool>,
+    pub temp_voice_lobby: Option<u64>,
+    pub language: Option<String>,
+    pub tts_cooldown_secs: Option<u64>,
+    pub llm_cooldown_secs: Option<u64>,
+    pub auto_join_idle_secs: Option<u64>,
+    pub manual_leave_cooldown_secs: Option<u64>,
+    pub eavesdrop_min_secs: Option<u64>,
+    pub eavesdrop_max_secs: Option<u64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct GuildSettingsRow {
+    auto_join: Option<i64>,
+    auto_join_welcome: Option<i64>,
+    auto_join_goodbye: Option<i64>,
+    auto_join_here_i_am: Option<i64>,
+    temp_voice_lobby: Option<String>,
+    language: Option<String>,
+    tts_cooldown_secs: Option<i64>,
+    llm_cooldown_secs: Option<i64>,
+    auto_join_idle_secs: Option<i64>,
+    manual_leave_cooldown_secs: Option<i64>,
+    eavesdrop_min_secs: Option<i64>,
+    eavesdrop_max_secs: Option<i64>,
+}
+
+fn opt_bool_to_int(value: Option<bool>) -> Option<i64> {
+    value.map(|v| if v { 1 } else { 0 })
+}
+
+fn opt_u64_to_text(value: Option<u64>) -> Option<String> {
+    value.map(|v| v.to_string())
+}
+
+/// Load the per-guild settings row, returning defaults when none exists yet.
+pub async fn load_guild_settings(
+    pool: &SqlitePool,
+    guild_id: u64,
+) -> Result<GuildSettings, sqlx::Error> {
+    let row: Option<GuildSettingsRow> = sqlx::query_as(
+        "SELECT auto_join, auto_join_welcome, auto_join_goodbye,
+                auto_join_here_i_am, temp_voice_lobby, language,
+                tts_cooldown_secs, llm_cooldown_secs,
+                auto_join_idle_secs, manual_leave_cooldown_secs,
+                eavesdrop_min_secs, eavesdrop_max_secs
+         FROM guild_settings WHERE guild_id = ?",
+    )
+    .bind(guild_id.to_string())
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(GuildSettings::default());
+    };
+    Ok(GuildSettings {
+        auto_join: row.auto_join.map(|v| v != 0),
+        auto_join_welcome: row.auto_join_welcome.map(|v| v != 0),
+        auto_join_goodbye: row.auto_join_goodbye.map(|v| v != 0),
+        auto_join_here_i_am: row.auto_join_here_i_am.map(|v| v != 0),
+        temp_voice_lobby: row
+            .temp_voice_lobby
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v != 0),
+        language: row.language.filter(|v| !v.trim().is_empty()),
+        tts_cooldown_secs: row
+            .tts_cooldown_secs
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| *v > 0),
+        llm_cooldown_secs: row
+            .llm_cooldown_secs
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| *v > 0),
+        auto_join_idle_secs: row
+            .auto_join_idle_secs
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| *v > 0),
+        manual_leave_cooldown_secs: row
+            .manual_leave_cooldown_secs
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| *v > 0),
+        eavesdrop_min_secs: row
+            .eavesdrop_min_secs
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| *v > 0),
+        eavesdrop_max_secs: row
+            .eavesdrop_max_secs
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| *v > 0),
+    })
+}
+
+/// Persist the per-guild feature overrides without touching the volume.
+pub async fn save_guild_settings(
+    pool: &SqlitePool,
+    guild_id: u64,
+    settings: &GuildSettings,
+) -> Result<(), sqlx::Error> {
+    let language = settings
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_lowercase());
+    sqlx::query(
+        "INSERT INTO guild_settings
+            (guild_id, auto_join, auto_join_welcome, auto_join_goodbye,
+             auto_join_here_i_am, temp_voice_lobby, language,
+             tts_cooldown_secs, llm_cooldown_secs,
+             auto_join_idle_secs, manual_leave_cooldown_secs,
+             eavesdrop_min_secs, eavesdrop_max_secs, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+         ON CONFLICT(guild_id) DO UPDATE SET
+            auto_join = excluded.auto_join,
+            auto_join_welcome = excluded.auto_join_welcome,
+            auto_join_goodbye = excluded.auto_join_goodbye,
+            auto_join_here_i_am = excluded.auto_join_here_i_am,
+            temp_voice_lobby = excluded.temp_voice_lobby,
+            language = excluded.language,
+            tts_cooldown_secs = excluded.tts_cooldown_secs,
+            llm_cooldown_secs = excluded.llm_cooldown_secs,
+            auto_join_idle_secs = excluded.auto_join_idle_secs,
+            manual_leave_cooldown_secs = excluded.manual_leave_cooldown_secs,
+            eavesdrop_min_secs = excluded.eavesdrop_min_secs,
+            eavesdrop_max_secs = excluded.eavesdrop_max_secs,
+            updated_at = CURRENT_TIMESTAMP",
+    )
+    .bind(guild_id.to_string())
+    .bind(opt_bool_to_int(settings.auto_join))
+    .bind(opt_bool_to_int(settings.auto_join_welcome))
+    .bind(opt_bool_to_int(settings.auto_join_goodbye))
+    .bind(opt_bool_to_int(settings.auto_join_here_i_am))
+    .bind(opt_u64_to_text(settings.temp_voice_lobby))
+    .bind(language)
+    .bind(settings.tts_cooldown_secs.map(|v| v as i64))
+    .bind(settings.llm_cooldown_secs.map(|v| v as i64))
+    .bind(settings.auto_join_idle_secs.map(|v| v as i64))
+    .bind(settings.manual_leave_cooldown_secs.map(|v| v as i64))
+    .bind(settings.eavesdrop_min_secs.map(|v| v as i64))
+    .bind(settings.eavesdrop_max_secs.map(|v| v as i64))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Effective language for a guild: the per-guild override when set, otherwise
+/// the process-wide `LANG` env variable (default `ita`).
+pub async fn guild_language(pool: &SqlitePool, guild_id: u64) -> String {
+    match load_guild_settings(pool, guild_id).await {
+        Ok(settings) => settings
+            .language
+            .unwrap_or_else(|| std::env::var("LANG").unwrap_or_else(|_| "ita".to_string())),
+        Err(_) => std::env::var("LANG").unwrap_or_else(|_| "ita".to_string()),
+    }
 }
 
 /// Check whether a user is allowed to use the bot in a guild, through either
@@ -1308,6 +1536,78 @@ mod tests {
         let loaded = load_guild_volumes(&pool).await.unwrap();
         assert!((loaded.get(&10).copied().unwrap() - 0.42).abs() < 0.001);
         assert!((loaded.get(&11).copied().unwrap() - 1.0).abs() < 0.001);
+    }
+
+    #[tokio::test]
+    async fn guild_settings_overrides_are_per_guild_and_preserve_volume() {
+        let pool = test_pool().await;
+        // Defaults when no row exists.
+        assert_eq!(
+            load_guild_settings(&pool, 10).await.unwrap(),
+            GuildSettings::default()
+        );
+        assert_eq!(
+            load_guild_settings(&pool, 11).await.unwrap(),
+            GuildSettings::default()
+        );
+
+        set_guild_volume(&pool, 10, 0.33).await.unwrap();
+        let settings_10 = GuildSettings {
+            auto_join: Some(true),
+            auto_join_welcome: Some(false),
+            auto_join_goodbye: Some(true),
+            auto_join_here_i_am: Some(true),
+            temp_voice_lobby: Some(1234),
+            language: Some("ENG".to_string()),
+            tts_cooldown_secs: Some(5),
+            llm_cooldown_secs: Some(15),
+            auto_join_idle_secs: Some(90),
+            manual_leave_cooldown_secs: Some(300),
+            eavesdrop_min_secs: Some(60),
+            eavesdrop_max_secs: Some(120),
+        };
+        save_guild_settings(&pool, 10, &settings_10).await.unwrap();
+        let settings_11 = GuildSettings {
+            auto_join: Some(false),
+            language: Some("ita".to_string()),
+            ..GuildSettings::default()
+        };
+        save_guild_settings(&pool, 11, &settings_11).await.unwrap();
+
+        let loaded_10 = load_guild_settings(&pool, 10).await.unwrap();
+        assert_eq!(loaded_10.auto_join, Some(true));
+        assert_eq!(loaded_10.auto_join_welcome, Some(false));
+        assert_eq!(loaded_10.temp_voice_lobby, Some(1234));
+        assert_eq!(loaded_10.language.as_deref(), Some("eng"));
+        assert_eq!(loaded_10.tts_cooldown_secs, Some(5));
+        assert_eq!(loaded_10.llm_cooldown_secs, Some(15));
+        assert_eq!(loaded_10.auto_join_idle_secs, Some(90));
+        assert_eq!(loaded_10.manual_leave_cooldown_secs, Some(300));
+        assert_eq!(loaded_10.eavesdrop_min_secs, Some(60));
+        assert_eq!(loaded_10.eavesdrop_max_secs, Some(120));
+
+        let loaded_11 = load_guild_settings(&pool, 11).await.unwrap();
+        assert_eq!(loaded_11.auto_join, Some(false));
+        assert_eq!(loaded_11.auto_join_welcome, None);
+        assert_eq!(loaded_11.language.as_deref(), Some("ita"));
+
+        // Saving feature settings must not reset the persisted volume.
+        let volumes = load_guild_volumes(&pool).await.unwrap();
+        assert!((volumes.get(&10).copied().unwrap() - 0.33).abs() < 0.001);
+        assert!((volumes.get(&11).copied().unwrap() - 1.0).abs() < 0.001);
+
+        // Clearing the overrides restores defaults for that guild only.
+        save_guild_settings(&pool, 10, &GuildSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            load_guild_settings(&pool, 10).await.unwrap(),
+            GuildSettings::default()
+        );
+        assert_eq!(
+            load_guild_settings(&pool, 11).await.unwrap().auto_join,
+            Some(false)
+        );
     }
 
     #[tokio::test]

@@ -621,6 +621,229 @@ fn playback_components(path: &str) -> Vec<serenity::CreateActionRow> {
     ])]
 }
 
+/// Play a local audio file through the centralized pipeline: self-demute/
+/// self-untimeout handling, guild volume, temp-file cleanup and track metadata.
+/// Shared by every playback path (TTS commands, cached audio, auto-join and
+/// eavesdrop) so cleanup/metadata never diverge between callers.
+pub async fn play_file_with_metadata(
+    ctx: &serenity::Context,
+    handler: &mut songbird::Call,
+    volume: &GuildVolumes,
+    guild_id: serenity::GuildId,
+    file_path: &str,
+    title: impl Into<String>,
+    voice: &str,
+) -> songbird::tracks::TrackHandle {
+    let source = songbird::input::File::new(file_path.to_string());
+    let track = play_with_volume(ctx, handler, source.into(), volume, guild_id).await;
+    attach_temp_cleanup(&track, file_path);
+    register_track_meta_with_path(&track, title, voice, file_path, guild_id);
+    track
+}
+
+/// Errors that can prevent a TTS/audio reply from being delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TtsPlaybackError {
+    NotReady,
+    MissingFile,
+}
+
+/// Generate TTS for a command and report failures by editing the reply.
+async fn generate_tts_or_report(
+    ctx: Context<'_>,
+    reply: &poise::ReplyHandle<'_>,
+    text: &str,
+    voice: &str,
+    effect: &str,
+) -> Option<tts::TtsResult> {
+    match tts::get_or_generate_tts_with_effect(text, voice, effect).await {
+        Ok(result) => Some(result),
+        Err(e) => {
+            log::error!("TTS generation failed: {}", e);
+            ctx.data().error_tracker.record_error(&BotError::tts_error(
+                &e.to_string(),
+                voice,
+                false,
+            ));
+            let error_msg = &ctx.data().lang.tts_error_google;
+            reply_edit(ctx, reply, error_msg.to_string()).await;
+            None
+        }
+    }
+}
+
+struct PlaybackReport<'a> {
+    file_path: &'a str,
+    display_text: &'a str,
+    title: &'a str,
+    voice: &'a str,
+    fallback_used: Option<&'a (String, String)>,
+}
+
+/// Build the "playing" reply content, appending the optional fallback note.
+fn build_playing_message(
+    lang: &lang::Lang,
+    display_text: &str,
+    voice: &str,
+    fallback_used: Option<&(String, String)>,
+) -> String {
+    let mut content = lang
+        .playing
+        .replacen("{}", display_text, 1)
+        .replacen("{}", voice, 1);
+    if let Some((clone_name, reason)) = fallback_used {
+        content.push_str("\n\n");
+        content.push_str(
+            &lang
+                .tts_clone_fallback
+                .replacen("{}", clone_name, 1)
+                .replacen("{}", reason, 1),
+        );
+    }
+    content
+}
+
+/// Play a file and update the ephemeral command reply with the playing message
+/// and Play/Stop buttons. Reply-edit errors are cosmetic and never propagate.
+async fn play_file_and_report(
+    ctx: Context<'_>,
+    reply: &poise::ReplyHandle<'_>,
+    guild_id: serenity::GuildId,
+    handler_lock: &std::sync::Arc<tokio::sync::Mutex<songbird::Call>>,
+    info: PlaybackReport<'_>,
+) -> Result<(), TtsPlaybackError> {
+    let mut handler = handler_lock.lock().await;
+    if handler.current_channel().is_none() {
+        return Err(TtsPlaybackError::NotReady);
+    }
+    log::info!("Playing audio file: {}", info.file_path);
+    if !tokio::fs::try_exists(info.file_path).await.unwrap_or(false) {
+        log::error!("TTS file does not exist: {}", info.file_path);
+        return Err(TtsPlaybackError::MissingFile);
+    }
+    let _track = play_file_with_metadata(
+        ctx.serenity_context(),
+        &mut handler,
+        &ctx.data().volume,
+        guild_id,
+        info.file_path,
+        info.title,
+        info.voice,
+    )
+    .await;
+    log::info!("Audio playback started in guild {}", guild_id);
+
+    let components = playback_components(info.file_path);
+    let content = build_playing_message(
+        &ctx.data().lang,
+        info.display_text,
+        info.voice,
+        info.fallback_used,
+    );
+
+    // Use match instead of ? so that an expired/invalid interaction token
+    // doesn't propagate to on_error as "Unknown interaction" — the audio
+    // already played successfully, so a failed message update is cosmetic.
+    match reply
+        .edit(
+            ctx,
+            poise::CreateReply::default()
+                .content(content)
+                .components(components)
+                .ephemeral(true),
+        )
+        .await
+    {
+        Ok(_) => {}
+        Err(e) => {
+            let e_str = e.to_string();
+            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged")
+            {
+                log::debug!(
+                    "reply.edit failed (interaction expired, audio already played): {}",
+                    e_str
+                );
+            } else {
+                log::warn!("reply.edit failed: {}", e_str);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn report_playback_error(
+    ctx: Context<'_>,
+    reply: &poise::ReplyHandle<'_>,
+    error: TtsPlaybackError,
+) {
+    let message = match error {
+        TtsPlaybackError::NotReady => ctx.data().lang.bot_not_ready.to_string(),
+        TtsPlaybackError::MissingFile => ctx.data().lang.tts_error.to_string(),
+    };
+    reply_edit(ctx, reply, message).await;
+}
+
+/// Deliver a generated TTS result: play it with the shared pipeline, attach
+/// cleanup and metadata, and report errors by editing the command reply.
+async fn play_tts_result(
+    ctx: Context<'_>,
+    reply: &poise::ReplyHandle<'_>,
+    guild_id: serenity::GuildId,
+    handler_lock: &std::sync::Arc<tokio::sync::Mutex<songbird::Call>>,
+    tts_result: &tts::TtsResult,
+    display_text: &str,
+    title: &str,
+) {
+    let result = play_file_and_report(
+        ctx,
+        reply,
+        guild_id,
+        handler_lock,
+        PlaybackReport {
+            file_path: &tts_result.file_path,
+            display_text,
+            title,
+            voice: &tts_result.actual_voice,
+            fallback_used: tts_result.fallback_used.as_ref(),
+        },
+    )
+    .await;
+    if let Err(error) = result {
+        report_playback_error(ctx, reply, error).await;
+    }
+}
+
+/// Deliver a plain audio file (no TTS generation) through the same pipeline.
+#[allow(clippy::too_many_arguments)]
+async fn play_file_reply(
+    ctx: Context<'_>,
+    reply: &poise::ReplyHandle<'_>,
+    guild_id: serenity::GuildId,
+    handler_lock: &std::sync::Arc<tokio::sync::Mutex<songbird::Call>>,
+    file_path: &str,
+    display_text: &str,
+    title: &str,
+    voice: &str,
+) {
+    let result = play_file_and_report(
+        ctx,
+        reply,
+        guild_id,
+        handler_lock,
+        PlaybackReport {
+            file_path,
+            display_text,
+            title,
+            voice,
+            fallback_used: None,
+        },
+    )
+    .await;
+    if let Err(error) = result {
+        report_playback_error(ctx, reply, error).await;
+    }
+}
+
 /// Wait up to ~2.5s for the voice connection to become active.
 async fn wait_for_voice_connection(
     handler_lock: &std::sync::Arc<tokio::sync::Mutex<songbird::Call>>,
@@ -663,27 +886,20 @@ async fn play_audio_with_ffmpeg_pipe(
 
     // Create the audio source only after confirming the bot is connected,
     // so we don't open a file handle that's immediately dropped on error.
-    let source = songbird::input::File::new(file_path.to_string());
-    let track = play_with_volume(
-        ctx.serenity_context(),
-        &mut handler,
-        source.into(),
-        &ctx.data().volume,
-        guild_id,
-    )
-    .await;
-    attach_temp_cleanup(&track, file_path);
     let title = std::path::Path::new(file_path)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("Audio");
-    register_track_meta_with_path(
-        &track,
+    let _track = play_file_with_metadata(
+        ctx.serenity_context(),
+        &mut handler,
+        &ctx.data().volume,
+        guild_id,
+        file_path,
         title.to_string(),
         "Custom Audio",
-        file_path,
-        guild_id,
-    );
+    )
+    .await;
     log::info!("Audio playback started for guild {}", guild_id);
     Ok(())
 }
@@ -753,6 +969,11 @@ pub struct Data {
     >,
     /// Channel where every bot command invocation is logged. Config: COMMAND_LOG_CHANNEL_ID.
     pub command_log_channel_id: Option<serenity::ChannelId>,
+    /// Per-guild timestamps for the configurable TTS/LLM cooldowns.
+    pub last_tts_at:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>>,
+    pub last_llm_at:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>>,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -1461,7 +1682,7 @@ async fn leave(ctx: Context<'_>) -> Result<(), Error> {
         let _ = manager.remove(guild_id).await;
         // Keep the background scanner from immediately re-joining the channel
         // after a manual /leave.
-        auto_join::note_manual_leave(ctx.data(), guild_id);
+        auto_join::note_manual_leave(ctx.data(), guild_id).await;
         ctx.send(
             poise::CreateReply::default()
                 .content(&ctx.data().lang.leave_success)
@@ -1532,6 +1753,9 @@ async fn speak(
     effect: Option<String>,
 ) -> Result<(), Error> {
     log::info!("[GUILDID : {}] speak command invoked by user {} with text: {:?}, voice: {:?}, effect: {:?}", ctx.guild_id().unwrap(), ctx.author().id, text, voice, effect);
+    if !check_guild_cooldown(ctx, false).await {
+        return Ok(());
+    }
     let (actual_voice, actual_effect) =
         match resolve_voice_and_effect(voice, effect, "Google").await {
             Ok(v) => v,
@@ -1629,105 +1853,27 @@ async fn speak(
         return Ok(());
     }
 
-    let tts_result =
-        match tts::get_or_generate_tts_with_effect(&text, &actual_voice, &actual_effect).await {
-            Ok(result) => result,
-            Err(e) => {
-                log::error!("TTS generation failed: {}", e);
-                ctx.data().error_tracker.record_error(&BotError::tts_error(
-                    &e.to_string(),
-                    &actual_voice,
-                    false,
-                ));
-                let error_msg = &ctx.data().lang.tts_error_google;
-                reply_edit(ctx, &reply, (error_msg).to_string()).await;
-                return Ok(());
-            }
-        };
-    // Surface a Google-fallback (cloned voice unavailable) in the final
-    // "playing" message instead of silently switching voices. It is appended
-    // there because a separate edit would be overwritten milliseconds later.
-    let fallback_note = tts_result
-        .fallback_used
-        .as_ref()
-        .map(|w| format!("\n\n{w}"))
-        .unwrap_or_default();
+    let Some(tts_result) =
+        generate_tts_or_report(ctx, &reply, &text, &actual_voice, &actual_effect).await
+    else {
+        return Ok(());
+    };
 
     if let Err(e) = database::insert_sentence(&ctx.data().db_pool, &text).await {
         log::error!("Failed to insert sentence into database: {}", e);
     }
 
-    let mut handler = handler_lock.lock().await;
-    if handler.current_channel().is_none() {
-        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
-        return Ok(());
-    }
-
     log::info!("TTS file path: {}", tts_result.file_path);
-    if !tokio::fs::try_exists(&tts_result.file_path)
-        .await
-        .unwrap_or(false)
-    {
-        log::error!("TTS file does not exist: {}", tts_result.file_path);
-        reply_edit(ctx, &reply, ctx.data().lang.tts_error.to_string()).await;
-        return Ok(());
-    }
-    log::info!("Playing audio file: {}", tts_result.file_path);
-    let source = songbird::input::File::new(tts_result.file_path.clone());
-    let track = play_with_volume(
-        ctx.serenity_context(),
-        &mut handler,
-        source.into(),
-        &ctx.data().volume,
+    play_tts_result(
+        ctx,
+        &reply,
         guild_id,
+        &handler_lock,
+        &tts_result,
+        &text,
+        &text,
     )
     .await;
-    attach_temp_cleanup(&track, &tts_result.file_path);
-    register_track_meta_with_path(
-        &track,
-        text.clone(),
-        tts_result.actual_voice.clone(),
-        &tts_result.file_path,
-        guild_id,
-    );
-    log::info!("Audio playback started in guild {}", guild_id);
-
-    let components = playback_components(&tts_result.file_path);
-
-    // Update the message with Play/Stop buttons. Use match instead of ? so
-    // that an expired/invalid interaction token doesn't propagate to on_error
-    // as "Unknown interaction" — the audio already played successfully, so
-    // a failed message update is cosmetic, not a real failure.
-    match reply
-        .edit(
-            ctx,
-            poise::CreateReply::default()
-                .content(
-                    ctx.data().lang.playing.replacen("{}", &text, 1).replacen(
-                        "{}",
-                        &tts_result.actual_voice,
-                        1,
-                    ) + &fallback_note,
-                )
-                .components(components)
-                .ephemeral(true),
-        )
-        .await
-    {
-        Ok(_) => {}
-        Err(e) => {
-            let e_str = e.to_string();
-            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged")
-            {
-                log::debug!(
-                    "speak: reply.edit failed (interaction expired, audio already played): {}",
-                    e_str
-                );
-            } else {
-                log::warn!("speak: reply.edit failed: {}", e_str);
-            }
-        }
-    }
 
     Ok(())
 }
@@ -1745,6 +1891,9 @@ async fn random(
     effect: Option<String>,
 ) -> Result<(), Error> {
     log::info!("[GUILDID : {}] random command invoked by user {} with voice: {:?}, text: {:?}, effect: {:?}", ctx.guild_id().unwrap(), ctx.author().id, voice, text, effect);
+    if !check_guild_cooldown(ctx, false).await {
+        return Ok(());
+    }
 
     // Track whether the user explicitly specified a voice or effect.
     // The cached-MP3 shortcut below must only trigger when no effect will be
@@ -1906,24 +2055,6 @@ async fn random(
 
     // If we found a cached MP3, play it directly without TTS generation
     if let Some(audio_path) = &cached_audio_path {
-        let mut handler = handler_lock.lock().await;
-        if handler.current_channel().is_none() {
-            reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
-            return Ok(());
-        }
-
-        log::info!("Playing cached audio file: {}", audio_path);
-        let source = songbird::input::File::new(audio_path.clone());
-        let track = play_with_volume(
-            ctx.serenity_context(),
-            &mut handler,
-            source.into(),
-            &ctx.data().volume,
-            guild_id,
-        )
-        .await;
-        log::info!("Audio playback started in guild {}", guild_id);
-
         // Derive a human-readable voice name from the filename token.
         // Filenames follow the pattern {voice_token}_[effect_]_{hash}.mp3
         // — extract the token and reverse-lookup the voice name for display.
@@ -1940,48 +2071,18 @@ async fn random(
         // (e.g., generated before ID3 tagging was added, or corrupted).
         let sentence_label =
             tts::read_id3_lyrics(audio_path).unwrap_or_else(|| "Cached audio".to_string());
-        register_track_meta_with_path(
-            &track,
-            sentence_label.clone(),
-            voice_name.clone(),
-            audio_path,
+        log::info!("Playing cached audio file: {}", audio_path);
+        play_file_reply(
+            ctx,
+            &reply,
             guild_id,
-        );
-        attach_temp_cleanup(&track, audio_path);
-
-        let components = playback_components(audio_path);
-
-        // Use match instead of ? so expired interaction tokens don't propagate
-        // to on_error — the audio already started playing on the line above.
-        match reply
-            .edit(
-                ctx,
-                poise::CreateReply::default()
-                    .content(
-                        ctx.data()
-                            .lang
-                            .playing
-                            .replacen("{}", &sentence_label, 1)
-                            .replacen("{}", &voice_name, 1),
-                    )
-                    .components(components)
-                    .ephemeral(true),
-            )
-            .await
-        {
-            Ok(_) => {}
-            Err(e) => {
-                let e_str = e.to_string();
-                if e_str.contains("Unknown interaction")
-                    || e_str.contains("already been acknowledged")
-                {
-                    log::debug!("random (cached): reply.edit failed (interaction expired, audio already played): {}", e_str);
-                } else {
-                    log::warn!("random (cached): reply.edit failed: {}", e_str);
-                }
-            }
-        }
-
+            &handler_lock,
+            audio_path,
+            &sentence_label,
+            &sentence_label,
+            &voice_name,
+        )
+        .await;
         return Ok(());
     }
 
@@ -2028,105 +2129,22 @@ async fn random(
         random_sentence.clone()
     };
 
-    let tts_result = match tts::get_or_generate_tts_with_effect(
-        &tts_text,
-        &actual_voice,
-        &actual_effect,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(e) => {
-            log::error!("TTS generation failed: {}", e);
-            ctx.data().error_tracker.record_error(&BotError::tts_error(
-                &e.to_string(),
-                &actual_voice,
-                false,
-            ));
-            let error_msg = &ctx.data().lang.tts_error_google;
-            reply_edit(ctx, &reply, (error_msg).to_string()).await;
-            return Ok(());
-        }
+    let Some(tts_result) =
+        generate_tts_or_report(ctx, &reply, &tts_text, &actual_voice, &actual_effect).await
+    else {
+        return Ok(());
     };
-    // Surface a Google-fallback (cloned voice unavailable) in the final
-    // "playing" message instead of silently switching voices. It is appended
-    // there because a separate edit would be overwritten milliseconds later.
-    let fallback_note = tts_result
-        .fallback_used
-        .as_ref()
-        .map(|w| format!("\n\n{w}"))
-        .unwrap_or_default();
-
-    let mut handler = handler_lock.lock().await;
-    if handler.current_channel().is_none() {
-        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
-        return Ok(());
-    }
-
     log::info!("TTS file path: {}", tts_result.file_path);
-    if !tokio::fs::try_exists(&tts_result.file_path)
-        .await
-        .unwrap_or(false)
-    {
-        log::error!("TTS file does not exist: {}", tts_result.file_path);
-        reply_edit(ctx, &reply, ctx.data().lang.tts_error.to_string()).await;
-        return Ok(());
-    }
-    log::info!("Playing audio file: {}", tts_result.file_path);
-    let source = songbird::input::File::new(tts_result.file_path.clone());
-    let track = play_with_volume(
-        ctx.serenity_context(),
-        &mut handler,
-        source.into(),
-        &ctx.data().volume,
+    play_tts_result(
+        ctx,
+        &reply,
         guild_id,
+        &handler_lock,
+        &tts_result,
+        &tts_text,
+        &tts_text,
     )
     .await;
-    attach_temp_cleanup(&track, &tts_result.file_path);
-    register_track_meta_with_path(
-        &track,
-        tts_text.clone(),
-        tts_result.actual_voice.clone(),
-        &tts_result.file_path,
-        guild_id,
-    );
-    log::info!("Audio playback started in guild {}", guild_id);
-
-    let components = playback_components(&tts_result.file_path);
-
-    // Same pattern as speak: don't propagate reply.edit errors to on_error
-    // since the audio already played successfully.
-    match reply
-        .edit(
-            ctx,
-            poise::CreateReply::default()
-                .content(
-                    ctx.data()
-                        .lang
-                        .playing
-                        .replacen("{}", &tts_text, 1)
-                        .replacen("{}", &tts_result.actual_voice, 1)
-                        + &fallback_note,
-                )
-                .components(components)
-                .ephemeral(true),
-        )
-        .await
-    {
-        Ok(_) => {}
-        Err(e) => {
-            let e_str = e.to_string();
-            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged")
-            {
-                log::debug!(
-                    "random: reply.edit failed (interaction expired, audio already played): {}",
-                    e_str
-                );
-            } else {
-                log::warn!("random: reply.edit failed: {}", e_str);
-            }
-        }
-    }
 
     Ok(())
 }
@@ -2154,6 +2172,9 @@ async fn ask(
         ctx.author().id,
         text
     );
+    if !check_guild_cooldown(ctx, true).await {
+        return Ok(());
+    }
 
     // Check if LLM is configured before doing anything else
     if !llm::is_configured() {
@@ -2276,12 +2297,14 @@ async fn ask(
         .await?;
 
     // Query the LLM with database context and conversation history.
+    let lang_code = ctx_lang_code(ctx).await;
     let llm_response = match llm::ask(
         &text,
         &db_sentences,
         &bot_nickname,
         &llm_history,
         allow_web_search,
+        &lang_code,
     )
     .await
     {
@@ -2372,105 +2395,22 @@ async fn ask(
         llm_response.clone()
     };
 
-    let tts_result = match tts::get_or_generate_tts_with_effect(
-        &tts_text,
-        &actual_voice,
-        &actual_effect,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(e) => {
-            log::error!("ask: TTS generation failed: {}", e);
-            ctx.data().error_tracker.record_error(&BotError::tts_error(
-                &e.to_string(),
-                &actual_voice,
-                false,
-            ));
-            let error_msg = &ctx.data().lang.tts_error_google;
-            reply_edit(ctx, &reply, (error_msg).to_string()).await;
-            return Ok(());
-        }
+    let Some(tts_result) =
+        generate_tts_or_report(ctx, &reply, &tts_text, &actual_voice, &actual_effect).await
+    else {
+        return Ok(());
     };
-    // Surface a Google-fallback (cloned voice unavailable) in the final
-    // "playing" message instead of silently switching voices. It is appended
-    // there because a separate edit would be overwritten milliseconds later.
-    let fallback_note = tts_result
-        .fallback_used
-        .as_ref()
-        .map(|w| format!("\n\n{w}"))
-        .unwrap_or_default();
-
-    let mut handler = handler_lock.lock().await;
-    if handler.current_channel().is_none() {
-        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
-        return Ok(());
-    }
-
     log::info!("ask: TTS file path: {}", tts_result.file_path);
-    if !tokio::fs::try_exists(&tts_result.file_path)
-        .await
-        .unwrap_or(false)
-    {
-        log::error!("ask: TTS file does not exist: {}", tts_result.file_path);
-        reply_edit(ctx, &reply, ctx.data().lang.tts_error.to_string()).await;
-        return Ok(());
-    }
-    log::info!("ask: Playing audio file: {}", tts_result.file_path);
-    let source = songbird::input::File::new(tts_result.file_path.clone());
-    let track = play_with_volume(
-        ctx.serenity_context(),
-        &mut handler,
-        source.into(),
-        &ctx.data().volume,
+    play_tts_result(
+        ctx,
+        &reply,
         guild_id,
+        &handler_lock,
+        &tts_result,
+        &llm_response,
+        &llm_response,
     )
     .await;
-    attach_temp_cleanup(&track, &tts_result.file_path);
-    register_track_meta_with_path(
-        &track,
-        llm_response.clone(),
-        tts_result.actual_voice.clone(),
-        &tts_result.file_path,
-        guild_id,
-    );
-    log::info!("ask: Audio playback started in guild {}", guild_id);
-
-    let components = playback_components(&tts_result.file_path);
-
-    // Use match instead of ? so expired interaction tokens don't propagate
-    // to on_error — the audio already played successfully.
-    match reply
-        .edit(
-            ctx,
-            poise::CreateReply::default()
-                .content(
-                    ctx.data()
-                        .lang
-                        .playing
-                        .replacen("{}", &llm_response, 1)
-                        .replacen("{}", &tts_result.actual_voice, 1)
-                        + &fallback_note,
-                )
-                .components(components)
-                .ephemeral(true),
-        )
-        .await
-    {
-        Ok(_) => {}
-        Err(e) => {
-            let e_str = e.to_string();
-            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged")
-            {
-                log::debug!(
-                    "ask: reply.edit failed (interaction expired, audio already played): {}",
-                    e_str
-                );
-            } else {
-                log::warn!("ask: reply.edit failed: {}", e_str);
-            }
-        }
-    }
 
     Ok(())
 }
@@ -2498,6 +2438,9 @@ async fn translate(
         text,
         target_lang
     );
+    if !check_guild_cooldown(ctx, true).await {
+        return Ok(());
+    }
 
     // Check if LLM is configured before doing anything else
     if !llm::is_configured() {
@@ -2598,7 +2541,8 @@ async fn translate(
         .await?;
 
     // Use the LLM to translate the text
-    let translated = match llm::translate(&text, &target_lang).await {
+    let lang_code = ctx_lang_code(ctx).await;
+    let translated = match llm::translate(&text, &target_lang, &lang_code).await {
         Ok(response) => response,
         Err(e) => {
             log::error!("[GUILDID : {}] translate - LLM failed: {}", guild_id, e);
@@ -2662,104 +2606,22 @@ async fn translate(
         translated.clone()
     };
 
-    let tts_result = match tts::get_or_generate_tts_with_effect(
-        &tts_text,
-        &actual_voice,
-        &actual_effect,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(e) => {
-            log::error!("translate: TTS generation failed: {}", e);
-            ctx.data().error_tracker.record_error(&BotError::tts_error(
-                &e.to_string(),
-                &actual_voice,
-                false,
-            ));
-            let error_msg = &ctx.data().lang.tts_error_google;
-            reply_edit(ctx, &reply, (error_msg).to_string()).await;
-            return Ok(());
-        }
+    let Some(tts_result) =
+        generate_tts_or_report(ctx, &reply, &tts_text, &actual_voice, &actual_effect).await
+    else {
+        return Ok(());
     };
-    // Surface a Google-fallback (cloned voice unavailable) in the final
-    // "playing" message instead of silently switching voices. It is appended
-    // there because a separate edit would be overwritten milliseconds later.
-    let fallback_note = tts_result
-        .fallback_used
-        .as_ref()
-        .map(|w| format!("\n\n{w}"))
-        .unwrap_or_default();
-
-    let mut handler = handler_lock.lock().await;
-    if handler.current_channel().is_none() {
-        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
-        return Ok(());
-    }
-
-    if !tokio::fs::try_exists(&tts_result.file_path)
-        .await
-        .unwrap_or(false)
-    {
-        log::error!(
-            "translate: TTS file does not exist: {}",
-            tts_result.file_path
-        );
-        reply_edit(ctx, &reply, ctx.data().lang.tts_error.to_string()).await;
-        return Ok(());
-    }
-    log::info!("translate: Playing audio file: {}", tts_result.file_path);
-    let source = songbird::input::File::new(tts_result.file_path.clone());
-    let track = play_with_volume(
-        ctx.serenity_context(),
-        &mut handler,
-        source.into(),
-        &ctx.data().volume,
+    log::info!("translate: TTS file path: {}", tts_result.file_path);
+    play_tts_result(
+        ctx,
+        &reply,
         guild_id,
+        &handler_lock,
+        &tts_result,
+        &translated,
+        &translated,
     )
     .await;
-    attach_temp_cleanup(&track, &tts_result.file_path);
-    register_track_meta_with_path(
-        &track,
-        translated.clone(),
-        tts_result.actual_voice.clone(),
-        &tts_result.file_path,
-        guild_id,
-    );
-
-    let components = playback_components(&tts_result.file_path);
-
-    match reply
-        .edit(
-            ctx,
-            poise::CreateReply::default()
-                .content(
-                    ctx.data()
-                        .lang
-                        .playing
-                        .replacen("{}", &translated, 1)
-                        .replacen("{}", &tts_result.actual_voice, 1)
-                        + &fallback_note,
-                )
-                .components(components)
-                .ephemeral(true),
-        )
-        .await
-    {
-        Ok(_) => {}
-        Err(e) => {
-            let e_str = e.to_string();
-            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged")
-            {
-                log::debug!(
-                    "translate: reply.edit failed (interaction expired): {}",
-                    e_str
-                );
-            } else {
-                log::warn!("translate: reply.edit failed: {}", e_str);
-            }
-        }
-    }
 
     Ok(())
 }
@@ -2780,6 +2642,9 @@ async fn joke(
         ctx.guild_id().unwrap(),
         ctx.author().id
     );
+    if !check_guild_cooldown(ctx, false).await {
+        return Ok(());
+    }
 
     let (actual_voice, actual_effect) =
         match resolve_voice_and_effect(voice, effect, "Google").await {
@@ -2895,10 +2760,11 @@ async fn joke(
 
     // JokeAPI only serves English + a few non-Italian languages. When the
     // configured language isn't English, translate the joke via the LLM so it
-    // matches LANG (falls back to the English joke if no LLM is configured).
-    let lang_code = std::env::var("LANG").unwrap_or_else(|_| "ita".to_string());
+    // matches the guild language (falls back to the English joke if no LLM is
+    // configured).
+    let lang_code = ctx_lang_code(ctx).await;
     if lang_code != "eng" && llm::is_configured() {
-        match llm::translate(&joke_text, "it").await {
+        match llm::translate(&joke_text, "it", &lang_code).await {
             Ok(translated) => {
                 log::info!(
                     "[GUILDID : {}] joke: translated to {} ({} chars)",
@@ -2951,98 +2817,22 @@ async fn joke(
         return Ok(());
     }
 
-    let tts_result = match tts::get_or_generate_tts_with_effect(
-        &tts_text,
-        &actual_voice,
-        &actual_effect,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(e) => {
-            log::error!("joke: TTS generation failed: {}", e);
-            ctx.data().error_tracker.record_error(&BotError::tts_error(
-                &e.to_string(),
-                &actual_voice,
-                false,
-            ));
-            let error_msg = &ctx.data().lang.tts_error_google;
-            reply_edit(ctx, &reply, (error_msg).to_string()).await;
-            return Ok(());
-        }
+    let Some(tts_result) =
+        generate_tts_or_report(ctx, &reply, &tts_text, &actual_voice, &actual_effect).await
+    else {
+        return Ok(());
     };
-    // Surface a Google-fallback (cloned voice unavailable) in the final
-    // "playing" message instead of silently switching voices. It is appended
-    // there because a separate edit would be overwritten milliseconds later.
-    let fallback_note = tts_result
-        .fallback_used
-        .as_ref()
-        .map(|w| format!("\n\n{w}"))
-        .unwrap_or_default();
-
-    let mut handler = handler_lock.lock().await;
-    if handler.current_channel().is_none() {
-        reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.to_string()).await;
-        return Ok(());
-    }
-
-    if !tokio::fs::try_exists(&tts_result.file_path)
-        .await
-        .unwrap_or(false)
-    {
-        log::error!("joke: TTS file does not exist: {}", tts_result.file_path);
-        reply_edit(ctx, &reply, ctx.data().lang.tts_error.to_string()).await;
-        return Ok(());
-    }
-    log::info!("joke: Playing audio file: {}", tts_result.file_path);
-    let source = songbird::input::File::new(tts_result.file_path.clone());
-    let track = play_with_volume(
-        ctx.serenity_context(),
-        &mut handler,
-        source.into(),
-        &ctx.data().volume,
+    log::info!("joke: TTS file path: {}", tts_result.file_path);
+    play_tts_result(
+        ctx,
+        &reply,
         guild_id,
+        &handler_lock,
+        &tts_result,
+        &tts_text,
+        &tts_text,
     )
     .await;
-    attach_temp_cleanup(&track, &tts_result.file_path);
-    register_track_meta_with_path(
-        &track,
-        tts_text.clone(),
-        tts_result.actual_voice.clone(),
-        &tts_result.file_path,
-        guild_id,
-    );
-
-    let components = playback_components(&tts_result.file_path);
-
-    match reply
-        .edit(
-            ctx,
-            poise::CreateReply::default()
-                .content(
-                    ctx.data()
-                        .lang
-                        .playing
-                        .replacen("{}", &tts_text, 1)
-                        .replacen("{}", &tts_result.actual_voice, 1)
-                        + &fallback_note,
-                )
-                .components(components)
-                .ephemeral(true),
-        )
-        .await
-    {
-        Ok(_) => {}
-        Err(e) => {
-            let e_str = e.to_string();
-            if e_str.contains("Unknown interaction") || e_str.contains("already been acknowledged")
-            {
-                log::debug!("joke: reply.edit failed (interaction expired): {}", e_str);
-            } else {
-                log::warn!("joke: reply.edit failed: {}", e_str);
-            }
-        }
-    }
 
     Ok(())
 }
@@ -4361,11 +4151,11 @@ fn soundboard_view(
 
     // Navigation row (prev / page indicator / next / close).
     let prev = serenity::CreateButton::new(format!("sb:prev:{}", session_id))
-        .label("◀ Prev")
+        .label(&lang.sb_prev_button)
         .style(serenity::ButtonStyle::Secondary)
         .disabled(page == 0);
     let next = serenity::CreateButton::new(format!("sb:next:{}", session_id))
-        .label("Next ▶")
+        .label(&lang.sb_next_button)
         .style(serenity::ButtonStyle::Secondary)
         .disabled(page + 1 >= total_pages);
     let close = serenity::CreateButton::new(format!("sb:close:{}", session_id))
@@ -4674,13 +4464,19 @@ async fn play_soundboard_item(
         if h.current_channel().is_none() {
             return Err(lang.sb_bot_disconnected.clone());
         }
-        let source = songbird::input::File::new(play_path.clone());
-        let track = play_with_volume(ctx, &mut h, source.into(), &data.volume, guild_id).await;
+        let _track = play_file_with_metadata(
+            ctx,
+            &mut h,
+            &data.volume,
+            guild_id,
+            &play_path,
+            "Soundboard",
+            "MyInstants",
+        )
+        .await;
         if is_temp {
-            attach_temp_cleanup(&track, &play_path);
             schedule_temp_fallback_cleanup(&play_path, 6 * 60 * 60);
         }
-        register_track_meta_with_path(&track, "Soundboard", "MyInstants", &play_path, guild_id);
     }
 
     Ok(lang.sb_playing.clone())
@@ -7293,6 +7089,67 @@ fn application_channel_name(
     channel_name_for(ctx)
 }
 
+/// Enforce the optional per-guild TTS or LLM cooldown. Returns `false` when
+/// the command should stop (a user-facing cooldown message was already sent).
+async fn check_guild_cooldown(ctx: Context<'_>, is_llm: bool) -> bool {
+    let Some(guild_id) = ctx.guild_id() else {
+        return true;
+    };
+    let settings = database::load_guild_settings(&ctx.data().db_pool, guild_id.get())
+        .await
+        .unwrap_or_default();
+    let limit = if is_llm {
+        settings.llm_cooldown_secs
+    } else {
+        settings.tts_cooldown_secs
+    };
+    let Some(limit) = limit else {
+        return true;
+    };
+    let map = if is_llm {
+        &ctx.data().last_llm_at
+    } else {
+        &ctx.data().last_tts_at
+    };
+    let now = std::time::Instant::now();
+    let remaining = {
+        let mut guard = map.lock().unwrap();
+        if let Some(prev) = guard.get(&guild_id.get()) {
+            let elapsed = now.duration_since(*prev).as_secs();
+            if elapsed < limit {
+                Some(limit - elapsed)
+            } else {
+                guard.insert(guild_id.get(), now);
+                None
+            }
+        } else {
+            guard.insert(guild_id.get(), now);
+            None
+        }
+    };
+    if let Some(remaining) = remaining {
+        let msg = ctx
+            .data()
+            .lang
+            .cooldown_active
+            .replacen("{}", &remaining.to_string(), 1);
+        let _ = ctx
+            .send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await;
+        return false;
+    }
+    true
+}
+
+/// Effective language code for the current guild (per-guild setting with
+/// `LANG` env fallback). Used for LLM prompt language.
+async fn ctx_lang_code(ctx: Context<'_>) -> String {
+    match ctx.guild_id() {
+        Some(guild_id) => database::guild_language(&ctx.data().db_pool, guild_id.get()).await,
+        None => env::var("LANG").unwrap_or_else(|_| "ita".to_string()),
+    }
+}
+
 /// Whether the invoking user is the server owner, an administrator, or the
 /// configured bot admin. This bypasses the allowlist and can use /allow /deny.
 async fn is_server_admin(ctx: Context<'_>, guild_id: serenity::GuildId) -> bool {
@@ -7465,10 +7322,11 @@ async fn allow(
     #[description = "Utente o ruolo da autorizzare"] target: AccessTarget,
     #[description = "Durata in ore (opzionale, vuoto = permanente)"] duration_hours: Option<u64>,
 ) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
     if let Some(0) = duration_hours {
         ctx.send(
             poise::CreateReply::default()
-                .content("La durata deve essere maggiore di zero ore.")
+                .content(&lang.allow_duration_zero)
                 .ephemeral(true),
         )
         .await?;
@@ -7492,6 +7350,7 @@ fn user_display_label(
     serenity_ctx: &serenity::Context,
     guild: Option<&serenity::Guild>,
     user_id: u64,
+    lang: &lang::Lang,
 ) -> String {
     let uid = serenity::UserId::new(user_id);
     if let Some(guild) = guild {
@@ -7514,7 +7373,7 @@ fn user_display_label(
                 .unwrap_or_else(|| user.name.clone())
         );
     }
-    "@utente".to_string()
+    lang.access_default_user.clone()
 }
 
 const ACCESS_PAGE_SIZE: usize = 8;
@@ -7554,7 +7413,7 @@ async fn build_access_list_page(
             continue;
         };
         let label = match grant.target_type.as_str() {
-            "user" => user_display_label(serenity_ctx, guild, id),
+            "user" => user_display_label(serenity_ctx, guild, id, lang),
             "role" | "everyone" => {
                 if id == guild_id.get() {
                     "@everyone".to_string()
@@ -7565,7 +7424,7 @@ async fn build_access_list_page(
                                 .get(&serenity::RoleId::new(id))
                                 .map(|r| r.name.clone())
                         })
-                        .unwrap_or_else(|| "ruolo".to_string());
+                        .unwrap_or_else(|| lang.access_default_role.clone());
                     format!("@{}", role_name)
                 }
             }
@@ -7588,7 +7447,7 @@ async fn build_access_list_page(
                     " {}",
                     lang.access_list_added_by.replacen(
                         "{}",
-                        &user_display_label(serenity_ctx, guild, id),
+                        &user_display_label(serenity_ctx, guild, id, lang),
                         1
                     )
                 )
@@ -7725,6 +7584,7 @@ fn track_label(track: &songbird::tracks::TrackHandle) -> String {
 /// Show the current track and the upcoming queue.
 #[poise::command(slash_command, user_cooldown = 3)]
 async fn queue(ctx: Context<'_>) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
     let Some(guild_id) = ctx.guild_id() else {
         ctx.send(
             poise::CreateReply::default()
@@ -7753,7 +7613,7 @@ async fn queue(ctx: Context<'_>) -> Result<(), Error> {
     if tracks.is_empty() {
         ctx.send(
             poise::CreateReply::default()
-                .content("🎶 La coda è vuota.")
+                .content(&lang.queue_empty)
                 .ephemeral(true),
         )
         .await?;
@@ -7769,10 +7629,17 @@ async fn queue(ctx: Context<'_>) -> Result<(), Error> {
         }
     }
     if tracks.len() > 11 {
-        desc.push_str(&format!("… e altre {} tracce in coda", tracks.len() - 11));
+        desc.push_str(
+            &lang
+                .queue_more_tracks
+                .replacen("{}", &(tracks.len() - 11).to_string(), 1),
+        );
     }
     let embed = serenity::CreateEmbed::new()
-        .title(format!("🎶 Coda ({} tracce)", tracks.len()))
+        .title(
+            lang.queue_title
+                .replacen("{}", &tracks.len().to_string(), 1),
+        )
         .description(desc)
         .color(0x5865F2);
     ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
@@ -7783,6 +7650,7 @@ async fn queue(ctx: Context<'_>) -> Result<(), Error> {
 /// Skip the current track.
 #[poise::command(slash_command, user_cooldown = 3)]
 async fn skip(ctx: Context<'_>) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
     log::info!(
         "[GUILDID : {}] skip command invoked by user {}",
         ctx.guild_id().map(|g| g.get()).unwrap_or(0),
@@ -7809,7 +7677,7 @@ async fn skip(ctx: Context<'_>) -> Result<(), Error> {
         drop(handler);
         ctx.send(
             poise::CreateReply::default()
-                .content("Nessun brano in riproduzione.")
+                .content(&lang.nothing_playing)
                 .ephemeral(true),
         )
         .await?;
@@ -7819,8 +7687,8 @@ async fn skip(ctx: Context<'_>) -> Result<(), Error> {
     let result = handler.queue().skip();
     drop(handler);
     let msg = match result {
-        Ok(()) => format!("⏭️ Saltato: **{}**", label),
-        Err(e) => format!("Impossibile saltare il brano: {}", e),
+        Ok(()) => lang.skip_done.replacen("{}", &label, 1),
+        Err(e) => lang.skip_failed.replacen("{}", &e.to_string(), 1),
     };
     ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
         .await?;
@@ -7830,6 +7698,7 @@ async fn skip(ctx: Context<'_>) -> Result<(), Error> {
 /// Pause the current track.
 #[poise::command(slash_command, user_cooldown = 3)]
 async fn pause(ctx: Context<'_>) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
     check_speak_permission(ctx).await?;
     let guild_id = ctx
         .guild_id()
@@ -7851,7 +7720,7 @@ async fn pause(ctx: Context<'_>) -> Result<(), Error> {
         drop(handler);
         ctx.send(
             poise::CreateReply::default()
-                .content("Nessun brano in riproduzione.")
+                .content(&lang.nothing_playing)
                 .ephemeral(true),
         )
         .await?;
@@ -7860,8 +7729,8 @@ async fn pause(ctx: Context<'_>) -> Result<(), Error> {
     let result = handler.queue().pause();
     drop(handler);
     let msg = match result {
-        Ok(()) => "⏸️ Riproduzione in pausa.".to_string(),
-        Err(e) => format!("Impossibile mettere in pausa: {}", e),
+        Ok(()) => lang.paused_done.clone(),
+        Err(e) => lang.pause_failed.replacen("{}", &e.to_string(), 1),
     };
     ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
         .await?;
@@ -7871,6 +7740,7 @@ async fn pause(ctx: Context<'_>) -> Result<(), Error> {
 /// Resume the paused track.
 #[poise::command(slash_command, user_cooldown = 3)]
 async fn resume(ctx: Context<'_>) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
     check_speak_permission(ctx).await?;
     let guild_id = ctx
         .guild_id()
@@ -7892,7 +7762,7 @@ async fn resume(ctx: Context<'_>) -> Result<(), Error> {
         drop(handler);
         ctx.send(
             poise::CreateReply::default()
-                .content("Nessun brano in riproduzione.")
+                .content(&lang.nothing_playing)
                 .ephemeral(true),
         )
         .await?;
@@ -7901,8 +7771,8 @@ async fn resume(ctx: Context<'_>) -> Result<(), Error> {
     let result = handler.queue().resume();
     drop(handler);
     let msg = match result {
-        Ok(()) => "▶️ Riproduzione ripresa.".to_string(),
-        Err(e) => format!("Impossibile riprendere la riproduzione: {}", e),
+        Ok(()) => lang.resumed_done.clone(),
+        Err(e) => lang.resume_failed.replacen("{}", &e.to_string(), 1),
     };
     ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
         .await?;
@@ -7912,6 +7782,7 @@ async fn resume(ctx: Context<'_>) -> Result<(), Error> {
 /// Show the currently playing track with position and state.
 #[poise::command(slash_command, rename = "nowplaying", user_cooldown = 3)]
 async fn nowplaying(ctx: Context<'_>) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
     let Some(guild_id) = ctx.guild_id() else {
         ctx.send(
             poise::CreateReply::default()
@@ -7940,7 +7811,7 @@ async fn nowplaying(ctx: Context<'_>) -> Result<(), Error> {
     let Some(track) = current else {
         ctx.send(
             poise::CreateReply::default()
-                .content("Nessun brano in riproduzione.")
+                .content(&lang.nothing_playing)
                 .ephemeral(true),
         )
         .await?;
@@ -7948,12 +7819,12 @@ async fn nowplaying(ctx: Context<'_>) -> Result<(), Error> {
     };
     let meta = track_meta(&track).unwrap_or_default();
     let title = if meta.title.is_empty() {
-        "Audio".to_string()
+        lang.audio_default_title.clone()
     } else {
         clip_label(&meta.title, 200)
     };
     let artist = if meta.artist.is_empty() {
-        "Sconosciuto".to_string()
+        lang.unknown_artist.clone()
     } else {
         clip_label(&meta.artist, 100)
     };
@@ -7963,19 +7834,19 @@ async fn nowplaying(ctx: Context<'_>) -> Result<(), Error> {
         .map(|i| format_duration(i.position))
         .unwrap_or_else(|| "00:00".to_string());
     let state = match info.as_ref().map(|i| &i.playing) {
-        Some(songbird::tracks::PlayMode::Play) => "▶️ In riproduzione",
-        Some(songbird::tracks::PlayMode::Pause) => "⏸️ In pausa",
-        _ => "⏹️ Fermo",
+        Some(songbird::tracks::PlayMode::Play) => &lang.state_playing,
+        Some(songbird::tracks::PlayMode::Pause) => &lang.state_paused,
+        _ => &lang.state_stopped,
     };
     let volume = (guild_volume(&ctx.data().volume, guild_id) * 100.0).round() as i64;
     let embed = serenity::CreateEmbed::new()
-        .title("🎧 In riproduzione")
+        .title(&lang.nowplaying_title)
         .color(0x5865F2)
-        .field("🎵 Titolo", title, false)
-        .field("🎤 Artista", artist, true)
-        .field("⏱️ Posizione", position, true)
-        .field("Stato", state, true)
-        .field("🔊 Volume", format!("{}%", volume), true);
+        .field(&lang.field_title, title, false)
+        .field(&lang.field_artist, artist, true)
+        .field(&lang.field_position, position, true)
+        .field(&lang.field_state, state, true)
+        .field(&lang.field_volume, format!("{}%", volume), true);
     ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
         .await?;
     Ok(())
@@ -7987,6 +7858,7 @@ async fn queue_remove(
     ctx: Context<'_>,
     #[description = "Posizione nella coda (1 = in riproduzione)"] position: u64,
 ) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
     check_speak_permission(ctx).await?;
     let guild_id = ctx
         .guild_id()
@@ -8009,14 +7881,16 @@ async fn queue_remove(
     if len == 0 {
         ctx.send(
             poise::CreateReply::default()
-                .content("🎶 La coda è vuota.")
+                .content(&lang.queue_empty)
                 .ephemeral(true),
         )
         .await?;
         return Ok(());
     }
     if position == 0 || position as usize > len {
-        let msg = format!("Posizione non valida: la coda ha {} tracce.", len);
+        let msg = lang
+            .queue_invalid_position
+            .replacen("{}", &len.to_string(), 1);
         ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
             .await?;
         return Ok(());
@@ -8025,17 +7899,19 @@ async fn queue_remove(
         let label = queue
             .current()
             .map(|track| track_label(&track))
-            .unwrap_or_else(|| "Audio".to_string());
+            .unwrap_or_else(|| lang.audio_default_title.clone());
         match queue.skip() {
-            Ok(()) => format!("⏭️ Rimosso il brano corrente: **{}**", label),
-            Err(e) => format!("Impossibile rimuovere il brano corrente: {}", e),
+            Ok(()) => lang.queue_removed_current.replacen("{}", &label, 1),
+            Err(e) => lang
+                .queue_remove_current_failed
+                .replacen("{}", &e.to_string(), 1),
         }
     } else if let Some(removed) = queue.dequeue(position as usize - 1) {
         let label = track_label(&removed);
         let _ = removed.stop();
-        format!("🗑️ Rimosso dalla coda: **{}**", label)
+        lang.queue_removed.replacen("{}", &label, 1)
     } else {
-        "Posizione non valida.".to_string()
+        lang.queue_invalid_position_generic.clone()
     };
     drop(handler);
     ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
@@ -8046,6 +7922,7 @@ async fn queue_remove(
 /// Clear the queue and stop the current track.
 #[poise::command(slash_command, rename = "queue-clear", user_cooldown = 3)]
 async fn queue_clear(ctx: Context<'_>) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
     check_speak_permission(ctx).await?;
     let guild_id = ctx
         .guild_id()
@@ -8067,7 +7944,7 @@ async fn queue_clear(ctx: Context<'_>) -> Result<(), Error> {
     if count == 0 {
         ctx.send(
             poise::CreateReply::default()
-                .content("🎶 La coda è già vuota.")
+                .content(&lang.queue_already_empty)
                 .ephemeral(true),
         )
         .await?;
@@ -8075,7 +7952,7 @@ async fn queue_clear(ctx: Context<'_>) -> Result<(), Error> {
     }
     handler.queue().stop();
     drop(handler);
-    let msg = format!("🧹 Coda svuotata ({} tracce rimosse).", count);
+    let msg = lang.queue_cleared.replacen("{}", &count.to_string(), 1);
     ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
         .await?;
     Ok(())
@@ -8084,6 +7961,7 @@ async fn queue_clear(ctx: Context<'_>) -> Result<(), Error> {
 /// Shuffle the tracks after the currently playing one.
 #[poise::command(slash_command, rename = "queue-shuffle", user_cooldown = 3)]
 async fn queue_shuffle(ctx: Context<'_>) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
     check_speak_permission(ctx).await?;
     let guild_id = ctx
         .guild_id()
@@ -8105,7 +7983,7 @@ async fn queue_shuffle(ctx: Context<'_>) -> Result<(), Error> {
     if len <= 2 {
         ctx.send(
             poise::CreateReply::default()
-                .content("Servono almeno 3 tracce in coda per mescolare.")
+                .content(&lang.queue_shuffle_min)
                 .ephemeral(true),
         )
         .await?;
@@ -8121,7 +7999,7 @@ async fn queue_shuffle(ctx: Context<'_>) -> Result<(), Error> {
         vq.extend(rest);
     });
     drop(handler);
-    let msg = format!("🔀 Mescolate {} tracce in coda.", shuffled);
+    let msg = lang.queue_shuffled.replacen("{}", &shuffled.to_string(), 1);
     ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
         .await?;
     Ok(())
@@ -8133,6 +8011,7 @@ async fn loop_mode(
     ctx: Context<'_>,
     #[description = "Modalità: off, track, queue"] mode: String,
 ) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
     check_speak_permission(ctx).await?;
     let guild_id = ctx
         .guild_id()
@@ -8140,7 +8019,7 @@ async fn loop_mode(
     let Some(mode) = LoopMode::parse(&mode) else {
         ctx.send(
             poise::CreateReply::default()
-                .content("Modalità non valida. Usa: off, track, queue.")
+                .content(&lang.loop_invalid_mode)
                 .ephemeral(true),
         )
         .await?;
@@ -8168,9 +8047,9 @@ async fn loop_mode(
         LoopMode::Queue => "queue",
     };
     let msg = match mode {
-        LoopMode::Off => "➡️ Loop disattivato.".to_string(),
-        LoopMode::Track => "🔂 Loop attivo: ripeto il brano corrente.".to_string(),
-        LoopMode::Queue => "🔁 Loop attivo: ripeto l'intera coda.".to_string(),
+        LoopMode::Off => lang.loop_off.clone(),
+        LoopMode::Track => lang.loop_track.clone(),
+        LoopMode::Queue => lang.loop_queue.clone(),
     };
     log::info!(
         "[GUILDID : {}] loop set to {} by user {}",
@@ -8443,18 +8322,14 @@ async fn play_url_impl(ctx: Context<'_>, url: String, play_next: bool) -> Result
     let parsed = match validate_play_url(&url) {
         Ok(u) => u,
         Err(_) => {
-            reply_error(
-                ctx,
-                "URL non valido o non consentito (sono ammessi solo link http/https pubblici).",
-            )
-            .await;
+            reply_error(ctx, language.play_invalid_url.clone()).await;
             return Ok(());
         }
     };
     let reply = ctx
         .send(
             poise::CreateReply::default()
-                .content("⏳ Scarico l'audio...")
+                .content(&language.play_downloading)
                 .ephemeral(true),
         )
         .await?;
@@ -8469,17 +8344,16 @@ async fn play_url_impl(ctx: Context<'_>, url: String, play_next: bool) -> Result
             Ok(result) => result,
             Err(reason) => {
                 let msg = match reason {
-                "invalid_url" => {
-                    "URL non valido o non consentito (sono ammessi solo link http/https pubblici)."
-                        .to_string()
-                }
-                "invalid_extension" => language.invalid_extension.clone(),
-                "too_large" => language
-                    .file_too_large
-                    .replacen("{}", &max_size_mb.to_string(), 1),
-                "invalid_audio" => language.unsupported_file.clone(),
-                _ => language.audio_download_failed.clone(),
-            };
+                    "invalid_url" => language.play_invalid_url.clone().to_string(),
+                    "invalid_extension" => language.invalid_extension.clone(),
+                    "too_large" => {
+                        language
+                            .file_too_large
+                            .replacen("{}", &max_size_mb.to_string(), 1)
+                    }
+                    "invalid_audio" => language.unsupported_file.clone(),
+                    _ => language.audio_download_failed.clone(),
+                };
                 reply_edit(ctx, &reply, msg).await;
                 return Ok(());
             }
@@ -8592,9 +8466,9 @@ async fn play_url_impl(ctx: Context<'_>, url: String, play_next: bool) -> Result
     }
     let components = playback_components(&file_path);
     let content = if play_next {
-        format!("🎵 Aggiunto in coda: **{}**", safe_name)
+        language.play_added_queue.replacen("{}", &safe_name, 1)
     } else {
-        format!("🎵 In riproduzione: **{}**", safe_name)
+        language.play_now_playing.replacen("{}", &safe_name, 1)
     };
     match reply
         .edit(
@@ -8629,6 +8503,7 @@ async fn userinfo(
     ctx: Context<'_>,
     #[description = "Utente da mostrare (default: te stesso)"] user: Option<serenity::UserId>,
 ) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
     let Some(guild_id) = ctx.guild_id() else {
         ctx.send(
             poise::CreateReply::default()
@@ -8666,16 +8541,28 @@ async fn userinfo(
     let mut embed = serenity::CreateEmbed::new()
         .title(format!("👤 {}", display_name))
         .color(0x5865F2)
-        .field("🔖 Username", format!("@{}", member.user.name), true)
-        .field("🤖 Bot", if member.user.bot { "sì" } else { "no" }, true)
         .field(
-            "📅 Account creato",
+            &lang.userinfo_username,
+            format!("@{}", member.user.name),
+            true,
+        )
+        .field(
+            "🤖 Bot",
+            if member.user.bot {
+                lang.yes_word.as_str()
+            } else {
+                lang.no_word.as_str()
+            },
+            true,
+        )
+        .field(
+            &lang.userinfo_account_created,
             format!("<t:{}:f>", created.unix_timestamp()),
             false,
         );
     if let Some(joined) = member.joined_at {
         embed = embed.field(
-            "📥 Ingresso nel server",
+            &lang.userinfo_joined_server,
             format!("<t:{}:f>", joined.unix_timestamp()),
             false,
         );
@@ -8689,7 +8576,7 @@ async fn userinfo(
             .collect();
         role_names.truncate(25);
         if !role_names.is_empty() {
-            embed = embed.field("🎭 Ruoli", role_names.join(", "), false);
+            embed = embed.field(&lang.userinfo_roles, role_names.join(", "), false);
         }
         if let Some(channel_id) = guild
             .voice_states
@@ -8697,7 +8584,11 @@ async fn userinfo(
             .and_then(|vs| vs.channel_id)
         {
             if let Some(channel) = guild.channels.get(&channel_id) {
-                embed = embed.field("🎙️ Canale vocale", format!("#{}", channel.name), true);
+                embed = embed.field(
+                    &lang.userinfo_voice_channel,
+                    format!("#{}", channel.name),
+                    true,
+                );
             }
         }
     }
@@ -8709,6 +8600,7 @@ async fn userinfo(
 /// Show information about the current server.
 #[poise::command(slash_command, user_cooldown = 3)]
 async fn serverinfo(ctx: Context<'_>) -> Result<(), Error> {
+    let lang = &ctx.data().lang;
     let Some(guild_id) = ctx.guild_id() else {
         ctx.send(
             poise::CreateReply::default()
@@ -8740,7 +8632,7 @@ async fn serverinfo(ctx: Context<'_>) -> Result<(), Error> {
                     .get(&guild.owner_id)
                     .map(|m| m.nick.clone().unwrap_or_else(|| m.user.name.clone()))
             })
-            .unwrap_or_else(|| "Proprietario".to_string());
+            .unwrap_or_else(|| lang.serverinfo_owner_fallback.clone());
         let text_channels = guild
             .channels
             .values()
@@ -8754,26 +8646,40 @@ async fn serverinfo(ctx: Context<'_>) -> Result<(), Error> {
         serenity::CreateEmbed::new()
             .title(format!("🏠 {}", guild.name))
             .color(0x5865F2)
-            .field("👑 Proprietario", owner_name, true)
-            .field("👥 Membri", guild.member_count.to_string(), true)
+            .field(&lang.serverinfo_owner, owner_name, true)
             .field(
-                "🎭 Ruoli",
+                &lang.serverinfo_members,
+                guild.member_count.to_string(),
+                true,
+            )
+            .field(
+                &lang.serverinfo_roles,
                 guild.roles.len().saturating_sub(1).to_string(),
                 true,
             )
-            .field("💬 Canali testuali", text_channels.to_string(), true)
-            .field("🔊 Canali vocali", voice_channels.to_string(), true)
             .field(
-                "🚀 Boost",
-                format!(
-                    "Livello {} ({} boost)",
-                    u8::from(guild.premium_tier),
-                    guild.premium_subscription_count.unwrap_or(0)
-                ),
+                &lang.serverinfo_text_channels,
+                text_channels.to_string(),
                 true,
             )
             .field(
-                "📅 Creazione",
+                &lang.serverinfo_voice_channels,
+                voice_channels.to_string(),
+                true,
+            )
+            .field(
+                &lang.serverinfo_boost,
+                lang.serverinfo_boost_level
+                    .replacen("{}", &u8::from(guild.premium_tier).to_string(), 1)
+                    .replacen(
+                        "{}",
+                        &guild.premium_subscription_count.unwrap_or(0).to_string(),
+                        1,
+                    ),
+                true,
+            )
+            .field(
+                &lang.serverinfo_created,
                 format!("<t:{}:f>", created.unix_timestamp()),
                 false,
             )
@@ -9318,6 +9224,9 @@ async fn define(
     #[description = "Parola da definire"] term: String,
 ) -> Result<(), Error> {
     let lang = &ctx.data().lang;
+    if !check_guild_cooldown(ctx, true).await {
+        return Ok(());
+    }
     let term = match utility::validate_define_term(&term) {
         Ok(term) => term,
         Err(()) => {
@@ -9395,7 +9304,8 @@ async fn define(
     }
 
     if llm::is_configured() {
-        match llm::define(&term).await {
+        let lang_code = ctx_lang_code(ctx).await;
+        match llm::define(&term, &lang_code).await {
             Ok(definition) => {
                 let embed = serenity::CreateEmbed::new()
                     .title(format!("📖 {}", term))
@@ -9454,6 +9364,9 @@ async fn translate_message(ctx: Context<'_>, message: serenity::Message) -> Resu
         return Ok(());
     };
     let lang = &ctx.data().lang;
+    if !check_guild_cooldown(ctx, true).await {
+        return Ok(());
+    }
     if !llm::is_configured() {
         ctx.send(
             poise::CreateReply::default()
@@ -9499,7 +9412,8 @@ async fn translate_message(ctx: Context<'_>, message: serenity::Message) -> Resu
                 .ephemeral(true),
         )
         .await?;
-    match llm::translate(text, &target).await {
+    let lang_code = ctx_lang_code(ctx).await;
+    match llm::translate(text, &target, &lang_code).await {
         Ok(translated) => {
             let _ = database::insert_sentence(&ctx.data().db_pool, &translated).await;
             let content =
@@ -9521,9 +9435,31 @@ async fn translate_message(ctx: Context<'_>, message: serenity::Message) -> Resu
 
 /// View or update per-guild bot settings.
 #[poise::command(slash_command, user_cooldown = 3)]
+#[allow(clippy::too_many_arguments)]
 async fn settings(
     ctx: Context<'_>,
     #[description = "Nuovo volume 0-100 (opzionale)"] volume: Option<i64>,
+    #[description = "Abilita/disabilita auto-join su questo server"] auto_join: Option<bool>,
+    #[description = "Abilita/disabilita messaggi di benvenuto"] welcome: Option<bool>,
+    #[description = "Abilita/disabilita messaggi di addio"] goodbye: Option<bool>,
+    #[description = "Abilita/disabilita annunci here-I-am"] here_i_am: Option<bool>,
+    #[description = "Canale lobby per canali vocali temporanei"]
+    #[channel_types("Voice")]
+    temp_voice_lobby: Option<serenity::GuildChannel>,
+    #[description = "Lingua del server: ita o eng (default per tornare all'env)"] language: Option<
+        String,
+    >,
+    #[description = "Cooldown TTS in secondi (0 = default)"] tts_cooldown_secs: Option<i64>,
+    #[description = "Cooldown LLM in secondi (0 = default)"] llm_cooldown_secs: Option<i64>,
+    #[description = "Secondi di inattività prima della disconnessione (0 = default)"]
+    idle_secs: Option<i64>,
+    #[description = "Cooldown dopo uscita manuale in secondi (0 = default)"]
+    manual_leave_secs: Option<i64>,
+    #[description = "Intervallo minimo eavesdrop in secondi (0 = default)"]
+    eavesdrop_min_secs: Option<i64>,
+    #[description = "Intervallo massimo eavesdrop in secondi (0 = default)"]
+    eavesdrop_max_secs: Option<i64>,
+    #[description = "Ripristina tutte le impostazioni ai default"] reset: Option<bool>,
 ) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
         ctx.send(
@@ -9543,6 +9479,89 @@ async fn settings(
         .await?;
         return Ok(());
     }
+    let lang = &ctx.data().lang;
+
+    let mut current = database::load_guild_settings(&ctx.data().db_pool, guild_id.get()).await?;
+    let mut settings_changed = false;
+    let mut reset_done = false;
+
+    if reset.unwrap_or(false) {
+        current = database::GuildSettings::default();
+        settings_changed = true;
+        reset_done = true;
+    }
+    if let Some(value) = auto_join {
+        current.auto_join = Some(value);
+        settings_changed = true;
+    }
+    if let Some(value) = welcome {
+        current.auto_join_welcome = Some(value);
+        settings_changed = true;
+    }
+    if let Some(value) = goodbye {
+        current.auto_join_goodbye = Some(value);
+        settings_changed = true;
+    }
+    if let Some(value) = here_i_am {
+        current.auto_join_here_i_am = Some(value);
+        settings_changed = true;
+    }
+    if let Some(channel) = temp_voice_lobby {
+        current.temp_voice_lobby = Some(channel.id.get());
+        settings_changed = true;
+    }
+    if let Some(code) = language {
+        let normalized = code.trim().to_lowercase();
+        if normalized.is_empty() || normalized == "default" || normalized == "env" {
+            current.language = None;
+        } else if normalized == "ita" || normalized == "eng" {
+            current.language = Some(normalized);
+        } else {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(&lang.settings_invalid_language)
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+        settings_changed = true;
+    }
+    if let Some(secs) = tts_cooldown_secs {
+        current.tts_cooldown_secs = (secs > 0).then_some(secs as u64);
+        settings_changed = true;
+    }
+    if let Some(secs) = llm_cooldown_secs {
+        current.llm_cooldown_secs = (secs > 0).then_some(secs as u64);
+        settings_changed = true;
+    }
+    if let Some(secs) = idle_secs {
+        current.auto_join_idle_secs = (secs > 0).then_some(secs as u64);
+        settings_changed = true;
+    }
+    if let Some(secs) = manual_leave_secs {
+        current.manual_leave_cooldown_secs = (secs > 0).then_some(secs as u64);
+        settings_changed = true;
+    }
+    if let Some(secs) = eavesdrop_min_secs {
+        current.eavesdrop_min_secs = (secs > 0).then_some(secs as u64);
+        settings_changed = true;
+    }
+    if let Some(secs) = eavesdrop_max_secs {
+        current.eavesdrop_max_secs = (secs > 0).then_some(secs as u64);
+        settings_changed = true;
+    }
+    if settings_changed {
+        database::save_guild_settings(&ctx.data().db_pool, guild_id.get(), &current).await?;
+        log::info!(
+            "[GUILDID : {}] settings updated by user {} (reset: {})",
+            guild_id,
+            ctx.author().id,
+            reset_done
+        );
+    }
+
+    let mut volume_note = None;
     if let Some(level) = volume {
         let level = level.clamp(0, 100);
         let vol = level as f32 / 100.0;
@@ -9556,42 +9575,133 @@ async fn settings(
                 }
             }
         }
-        ctx.send(
-            poise::CreateReply::default()
-                .content(format!("🔊 Volume impostato a {}%", level))
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
+        volume_note = Some(lang.volume_set.replacen("{}", &level.to_string(), 1));
     }
-    let current_volume = (guild_volume(&ctx.data().volume, guild_id) * 100.0).round() as i64;
-    let temp_voice = if let Some(lobby) = auto_join::temp_voice_lobby() {
-        ctx.cache()
-            .guild(guild_id)
-            .and_then(|g| g.channels.get(&lobby).map(|c| c.name.clone()))
-            .map(|name| format!("{} (#{})", ctx.data().lang.status_active, name))
-            .unwrap_or_else(|| ctx.data().lang.status_active.clone())
-    } else {
-        ctx.data().lang.status_inactive.clone()
+
+    let status_for = |value: Option<bool>, default: bool| -> String {
+        match value {
+            Some(true) => lang.status_active.clone(),
+            Some(false) => lang.status_inactive.clone(),
+            None => format!(
+                "{} ({})",
+                lang.status_default,
+                if default {
+                    &lang.status_active
+                } else {
+                    &lang.status_inactive
+                }
+            ),
+        }
     };
+    let seconds_for = |value: Option<u64>, default: u64| -> String {
+        match value {
+            Some(v) => format!("{}s", v),
+            None => format!("{} ({}s)", lang.status_default, default),
+        }
+    };
+
+    let current_volume = (guild_volume(&ctx.data().volume, guild_id) * 100.0).round() as i64;
+    let temp_voice =
+        match auto_join::temp_voice_lobby_for_guild(&ctx.data().db_pool, guild_id.get()).await {
+            Some(lobby) => ctx
+                .cache()
+                .guild(guild_id)
+                .and_then(|g| g.channels.get(&lobby).map(|c| c.name.clone()))
+                .map(|name| format!("{} (#{})", lang.status_active, name))
+                .unwrap_or_else(|| lang.status_active.clone()),
+            None => lang.status_inactive.clone(),
+        };
     let eavesdrop =
         match voice_eavesdrop::is_enabled_for_guild(&ctx.data().db_pool, guild_id.get()).await {
-            Ok(true) => ctx.data().lang.status_active.clone(),
-            Ok(false) => ctx.data().lang.status_inactive.clone(),
-            Err(_) => ctx.data().lang.status_not_initialized.clone(),
+            Ok(true) => lang.status_active.clone(),
+            Ok(false) => lang.status_inactive.clone(),
+            Err(_) => lang.status_not_initialized.clone(),
         };
+    let language_value = match &current.language {
+        Some(code) => code.clone(),
+        None => format!(
+            "{} ({})",
+            lang.status_default,
+            env::var("LANG").unwrap_or_else(|_| "ita".to_string())
+        ),
+    };
+
     let embed = serenity::CreateEmbed::new()
-        .title(&ctx.data().lang.settings_title)
+        .title(&lang.settings_title)
         .color(0x5865F2)
+        .field(&lang.settings_volume, format!("{}%", current_volume), true)
         .field(
-            &ctx.data().lang.settings_volume,
-            format!("{}%", current_volume),
+            &lang.settings_auto_join,
+            status_for(current.auto_join, ctx.data().auto_join_enabled),
             true,
         )
-        .field(&ctx.data().lang.settings_temp_voice, temp_voice, true)
-        .field(&ctx.data().lang.settings_eavesdrop, eavesdrop, true);
-    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
-        .await?;
+        .field(
+            &lang.settings_welcome,
+            status_for(current.auto_join_welcome, ctx.data().auto_join_welcome),
+            true,
+        )
+        .field(
+            &lang.settings_goodbye,
+            status_for(current.auto_join_goodbye, ctx.data().auto_join_goodbye),
+            true,
+        )
+        .field(
+            &lang.settings_here_i_am,
+            status_for(
+                current.auto_join_here_i_am,
+                ctx.data().auto_join_shared.here_i_am_enabled,
+            ),
+            true,
+        )
+        .field(&lang.settings_temp_voice, temp_voice, true)
+        .field(&lang.settings_eavesdrop, eavesdrop, true)
+        .field(&lang.settings_language, language_value, true)
+        .field(
+            &lang.settings_tts_cooldown,
+            seconds_for(current.tts_cooldown_secs, 0),
+            true,
+        )
+        .field(
+            &lang.settings_llm_cooldown,
+            seconds_for(current.llm_cooldown_secs, 0),
+            true,
+        )
+        .field(
+            &lang.settings_idle_disconnect,
+            seconds_for(
+                current.auto_join_idle_secs,
+                auto_join::config_idle_disconnect_secs(),
+            ),
+            true,
+        )
+        .field(
+            &lang.settings_manual_leave_cooldown,
+            seconds_for(
+                current.manual_leave_cooldown_secs,
+                auto_join::config_manual_leave_cooldown_secs(),
+            ),
+            true,
+        )
+        .field(
+            &lang.settings_eavesdrop_min,
+            seconds_for(current.eavesdrop_min_secs, lang::eavesdrop_secs_range().0),
+            true,
+        )
+        .field(
+            &lang.settings_eavesdrop_max,
+            seconds_for(current.eavesdrop_max_secs, lang::eavesdrop_secs_range().1),
+            true,
+        );
+
+    let mut reply = poise::CreateReply::default().embed(embed).ephemeral(true);
+    if reset_done {
+        reply = reply.content(&lang.settings_reset_done);
+    } else if settings_changed {
+        reply = reply.content(&lang.settings_saved);
+    } else if let Some(note) = volume_note {
+        reply = reply.content(note);
+    }
+    ctx.send(reply).await?;
     Ok(())
 }
 
@@ -9961,23 +10071,22 @@ async fn main() {
                     // join-to-create rooms) is spawned so the gateway event
                     // handler never blocks on HTTP/LLM/TTS.
                     if let serenity::FullEvent::VoiceStateUpdate { old, new } = event {
-                        if data.auto_join_enabled {
-                            let runtime = auto_join::AutoJoinRuntime::from_data(data);
-                            auto_join::spawn_voice_state_update(
-                                ctx.clone(),
-                                runtime,
-                                old.clone(),
-                                new.clone(),
-                            );
-                        }
-                        if auto_join::temp_voice_lobby().is_some() {
-                            auto_join::spawn_temp_voice_update(
-                                ctx.clone(),
-                                old.clone(),
-                                new.clone(),
-                                data.db_pool.clone(),
-                            );
-                        }
+                        // Spawned unconditionally: both auto-join and temp voice
+                        // resolve their per-guild settings (with env fallback)
+                        // inside the background task.
+                        let runtime = auto_join::AutoJoinRuntime::from_data(data);
+                        auto_join::spawn_voice_state_update(
+                            ctx.clone(),
+                            runtime,
+                            old.clone(),
+                            new.clone(),
+                        );
+                        auto_join::spawn_temp_voice_update(
+                            ctx.clone(),
+                            old.clone(),
+                            new.clone(),
+                            data.db_pool.clone(),
+                        );
                     }
                     if let serenity::FullEvent::InteractionCreate { interaction: serenity::Interaction::Component(component) } = event {
                             let allowed = component_user_allowed(ctx, data, component).await;
@@ -10137,17 +10246,17 @@ async fn main() {
                                         .field("🎙️ /createvoice", &lang.help_createvoice_desc, false)
                                         .field("📋 /myvoices", &lang.help_myvoices_desc, false)
                                         .field("🗑️ /deletevoice", &lang.help_deletevoice_desc, false)
-                                        .field("🎶 /queue", "Mostra la coda di riproduzione", false)
-                                        .field("🎧 /nowplaying", "Mostra il brano in riproduzione", false)
-                                        .field("⏭️ /skip", "Salta il brano corrente", false)
-                                        .field("⏸️ /pause", "Mette in pausa la riproduzione", false)
-                                        .field("▶️ /resume", "Riprende la riproduzione", false)
-                                        .field("🔗 /play", "Riproduce un file audio da URL diretto", false)
-                                        .field("⏭️ /playnext", "Inserisce un audio da URL subito dopo il brano corrente", false)
-                                        .field("🧹 /queue-remove", "Rimuove una traccia dalla coda", false)
-                                        .field("🔥 /queue-clear", "Svuota la coda", false)
-                                        .field("🔀 /queue-shuffle", "Mescola la coda", false)
-                                        .field("🔁 /loop", "Imposta il loop: off, track o queue", false)
+                                        .field("🎶 /queue", &lang.help_queue_desc, false)
+                                        .field("🎧 /nowplaying", &lang.help_nowplaying_desc, false)
+                                        .field("⏭️ /skip", &lang.help_skip_desc, false)
+                                        .field("⏸️ /pause", &lang.help_pause_desc, false)
+                                        .field("▶️ /resume", &lang.help_resume_desc, false)
+                                        .field("🔗 /play", &lang.help_play_desc, false)
+                                        .field("⏭️ /playnext", &lang.help_playnext_desc, false)
+                                        .field("🧹 /queue-remove", &lang.help_queue_remove_desc, false)
+                                        .field("🔥 /queue-clear", &lang.help_queue_clear_desc, false)
+                                        .field("🔀 /queue-shuffle", &lang.help_queue_shuffle_desc, false)
+                                        .field("🔁 /loop", &lang.help_loop_desc, false)
                                         .field("↔️ /move", &lang.help_move_desc, false)
                                         .field("↔️ /move-all", &lang.help_move_all_desc, false)
                                         .field("🔌 /disconnect", &lang.help_disconnect_desc, false)
@@ -10161,9 +10270,9 @@ async fn main() {
                                         .color(0x99AAB5)
                                         .field("🤔 /ask", &lang.help_ask_desc, false)
                                         .field("🌐 /translate", &lang.help_translate_desc, false)
-                                        .field("🌐 Traduci messaggio", &lang.help_translate_reply_desc, false)
+                                        .field(&lang.help_translate_reply_label, &lang.help_translate_reply_desc, false)
                                         .field("📖 /define", &lang.help_define_desc, false)
-                                        .field("🧹 /reset-chat", "Cancella la memoria della conversazione del server", false),
+                                        .field("🧹 /reset-chat", &lang.help_reset_chat_desc, false),
                                     "admin" => serenity::CreateEmbed::new()
                                         .title(&lang.help_title)
                                         .color(0xED4245)
@@ -10182,11 +10291,11 @@ async fn main() {
                                         .field("🏷️ /tempnick", &lang.help_tempnick_desc, false)
                                         .field("✅ /allow", &lang.help_allow_desc, false)
                                         .field("⛔ /deny", &lang.help_deny_desc, false)
-                                        .field("🔐 /access-list", "Mostra utenti e ruoli autorizzati", false)
-                                        .field("⚙️ /settings", "Mostra o modifica le impostazioni del server", false)
-                                        .field("👤 /userinfo", "Mostra info su un utente", false)
-                                        .field("🏠 /serverinfo", "Mostra info sul server", false)
-                                        .field("🧹 /reset-chat", "Cancella la memoria della conversazione del server", false)
+                                        .field("🔐 /access-list", &lang.help_access_list_desc, false)
+                                        .field("⚙️ /settings", &lang.help_settings_desc, false)
+                                        .field("👤 /userinfo", &lang.help_userinfo_desc, false)
+                                        .field("🏠 /serverinfo", &lang.help_serverinfo_desc, false)
+                                        .field("🧹 /reset-chat", &lang.help_reset_chat_desc, false)
                                         .field("🖼️ /avatar", &lang.help_avatar_desc, false)
                                         .field("🔇 /disable", &lang.eavesdrop_disabled_desc, false)
                                         .field("🔊 /enable", &lang.eavesdrop_enabled_desc, false)
@@ -10206,27 +10315,27 @@ async fn main() {
                                         .field("🎙️ /createvoice", &lang.help_createvoice_desc, false)
                                         .field("📋 /myvoices", &lang.help_myvoices_desc, false)
                                         .field("🗑️ /deletevoice", &lang.help_deletevoice_desc, false)
-                                        .field("🎶 /queue", "Mostra la coda di riproduzione", false)
-                                        .field("🎧 /nowplaying", "Mostra il brano in riproduzione", false)
-                                        .field("⏭️ /skip", "Salta il brano corrente", false)
-                                        .field("⏸️ /pause", "Mette in pausa la riproduzione", false)
-                                        .field("▶️ /resume", "Riprende la riproduzione", false)
-                                        .field("🔗 /play", "Riproduce un file audio da URL diretto", false)
-                                        .field("⏭️ /playnext", "Inserisce un audio da URL subito dopo il brano corrente", false)
-                                        .field("🧹 /queue-remove", "Rimuove una traccia dalla coda", false)
-                                        .field("🔥 /queue-clear", "Svuota la coda", false)
-                                        .field("🔀 /queue-shuffle", "Mescola la coda", false)
-                                        .field("🔁 /loop", "Imposta il loop: off, track o queue", false)
+                                        .field("🎶 /queue", &lang.help_queue_desc, false)
+                                        .field("🎧 /nowplaying", &lang.help_nowplaying_desc, false)
+                                        .field("⏭️ /skip", &lang.help_skip_desc, false)
+                                        .field("⏸️ /pause", &lang.help_pause_desc, false)
+                                        .field("▶️ /resume", &lang.help_resume_desc, false)
+                                        .field("🔗 /play", &lang.help_play_desc, false)
+                                        .field("⏭️ /playnext", &lang.help_playnext_desc, false)
+                                        .field("🧹 /queue-remove", &lang.help_queue_remove_desc, false)
+                                        .field("🔥 /queue-clear", &lang.help_queue_clear_desc, false)
+                                        .field("🔀 /queue-shuffle", &lang.help_queue_shuffle_desc, false)
+                                        .field("🔁 /loop", &lang.help_loop_desc, false)
                                         .field("🤔 /ask", &lang.help_ask_desc, false)
                                         .field("🌐 /translate", &lang.help_translate_desc, false)
-                                        .field("🌐 Traduci messaggio", &lang.help_translate_reply_desc, false)
+                                        .field(&lang.help_translate_reply_label, &lang.help_translate_reply_desc, false)
                                         .field("📖 /define", &lang.help_define_desc, false)
                                         .field("📊 /poll", &lang.help_poll_desc, false)
                                         .field("⏰ /remind", &lang.help_remind_desc, false)
                                         .field("📋 /reminders", &lang.help_reminders_desc, false)
                                         .field("🗑️ /remind-cancel", &lang.help_remind_cancel_desc, false)
                                         .field("⏱️ /uptime", &lang.help_uptime_desc, false)
-                                        .field("🧹 /reset-chat", "Cancella la memoria della conversazione del server", false)
+                                        .field("🧹 /reset-chat", &lang.help_reset_chat_desc, false)
                                         .field("📊 /stats", &lang.help_stats_desc, false)
                                         .field("🏓 /ping", &lang.help_ping_desc, false)
                                         .field("🩺 /health", &lang.help_health_desc, false)
@@ -10243,10 +10352,10 @@ async fn main() {
                                         .field("🏷️ /tempnick", &lang.help_tempnick_desc, false)
                                         .field("✅ /allow", &lang.help_allow_desc, false)
                                         .field("⛔ /deny", &lang.help_deny_desc, false)
-                                        .field("🔐 /access-list", "Mostra utenti e ruoli autorizzati", false)
-                                        .field("⚙️ /settings", "Mostra o modifica le impostazioni del server", false)
-                                        .field("👤 /userinfo", "Mostra info su un utente", false)
-                                        .field("🏠 /serverinfo", "Mostra info sul server", false)
+                                        .field("🔐 /access-list", &lang.help_access_list_desc, false)
+                                        .field("⚙️ /settings", &lang.help_settings_desc, false)
+                                        .field("👤 /userinfo", &lang.help_userinfo_desc, false)
+                                        .field("🏠 /serverinfo", &lang.help_serverinfo_desc, false)
                                         .field("🖼️ /avatar", &lang.help_avatar_desc, false)
                                         .field("🔇 /disable", &lang.eavesdrop_disabled_desc, false)
                                         .field("🔊 /enable", &lang.eavesdrop_enabled_desc, false)
@@ -10439,10 +10548,7 @@ async fn main() {
                                     }
                                     let mut handler = handler_lock.lock().await;
                                     log::info!("Playing audio file: {}", playback_path);
-                                    let source = songbird::input::File::new(playback_path.clone());
-                                    let track = play_with_volume(ctx, &mut handler, source.into(), &data.volume, guild_id).await;
-                                    attach_temp_cleanup(&track, &playback_path);
-                                    register_track_meta_with_path(&track, playback_title(&playback_path), "Replay", &playback_path, guild_id);
+                                    let _track = play_file_with_metadata(ctx, &mut handler, &data.volume, guild_id, &playback_path, playback_title(&playback_path), "Replay").await;
                                     log::info!("Audio playback started in guild {}", guild_id);
                                     drop(handler);
                                 }
@@ -10788,13 +10894,14 @@ async fn main() {
                 // stays in sync across owners.
                 let auto_join_shared = std::sync::Arc::new(auto_join::AutoJoinShared::new(auto_join_here_i_am));
 
-                // If auto-join is enabled, spawn a background loop that watches
-                // each connected voice channel and disconnects the bot after it
-                // has been alone for the configured timeout.
-                if auto_join_enabled {
+                // Background loops run always; each guild's auto-join switch
+                // (per-guild override or AUTO_JOIN_VOICE default) is checked
+                // inside the loop before acting.
+                {
                     let idle_ctx = ctx.clone();
+                    let idle_pool = db_pool.clone();
                     tokio::spawn(async move {
-                        auto_join::idle_disconnect_loop(idle_ctx).await;
+                        auto_join::idle_disconnect_loop(idle_ctx, idle_pool).await;
                     });
                     let scanner_ctx = ctx.clone();
                     let scanner_shared = (*auto_join_shared).clone();
@@ -10860,6 +10967,8 @@ async fn main() {
                     last_goodbye: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                     soundboard_sessions: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                     command_log_channel_id,
+                    last_tts_at: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                    last_llm_at: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 })
             })
         })
@@ -11137,6 +11246,23 @@ mod tests {
             max_age + std::time::Duration::from_secs(1),
             max_age
         ));
+    }
+
+    #[test]
+    fn playing_message_includes_fallback_note() {
+        let lang = lang::Lang::for_code("eng");
+        let plain = build_playing_message(&lang, "hello", "Google", None);
+        assert_eq!(plain, "Playing: **hello** with voice: Google");
+        let fallback = build_playing_message(
+            &lang,
+            "hello",
+            "Google",
+            Some(&("myvoice".to_string(), "timeout".to_string())),
+        );
+        assert_eq!(
+            fallback,
+            "Playing: **hello** with voice: Google\n\n⚠️ Cloned voice 'myvoice' is not available (timeout), using Google"
+        );
     }
 
     #[test]
