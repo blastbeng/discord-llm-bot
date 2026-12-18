@@ -21,6 +21,21 @@ use serenity::model::id::RoleId;
 use serenity::model::permissions::Permissions;
 use serenity::model::timestamp::Timestamp;
 use serenity::prelude::Context;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a successful/attempted timeout check is trusted before another
+/// REST member fetch is issued. Playback commands can be frequent; a 5-minute
+/// window cuts the extra request to a small fraction while still self-healing
+/// a freshly applied timeout quickly.
+const TIMEOUT_CHECK_TTL: Duration = Duration::from_secs(300);
+
+static TIMEOUT_CHECK_CACHE: LazyLock<Mutex<std::collections::HashMap<u64, Instant>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn should_skip_timeout_check(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|t| now.duration_since(t) < TIMEOUT_CHECK_TTL)
+}
 
 /// Whether a permission set grants the right to remove timeouts.
 fn grants_untimeout(p: Permissions) -> bool {
@@ -69,6 +84,15 @@ fn is_timed_out(until: Option<Timestamp>) -> bool {
 /// missing permission) it logs a warning and returns; the calling command
 /// proceeds and may fail with "missing permissions" as before.
 pub async fn ensure_bot_not_timed_out(ctx: &Context, guild_id: serenity::model::id::GuildId) {
+    let now = Instant::now();
+    {
+        let mut cache = TIMEOUT_CHECK_CACHE.lock().unwrap();
+        if should_skip_timeout_check(cache.get(&guild_id.get()).copied(), now) {
+            return;
+        }
+        cache.insert(guild_id.get(), now);
+    }
+
     let bot_user_id = ctx.cache.current_user().id;
 
     let member = match ctx.http.get_member(guild_id, bot_user_id).await {
@@ -116,5 +140,18 @@ pub async fn ensure_bot_not_timed_out(ctx: &Context, guild_id: serenity::model::
         Err(e) => {
             log::warn!("voice_timeout: failed to self-untimeout in guild {}: {}", guild_id, e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_check_cache_window() {
+        let start = Instant::now();
+        assert!(!should_skip_timeout_check(None, start));
+        assert!(should_skip_timeout_check(Some(start), start + Duration::from_secs(60)));
+        assert!(!should_skip_timeout_check(Some(start), start + TIMEOUT_CHECK_TTL));
     }
 }

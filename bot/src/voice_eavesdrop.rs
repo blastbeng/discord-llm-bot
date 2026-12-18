@@ -45,7 +45,6 @@ pub async fn set_enabled(enable: bool) -> Option<bool> {
 }
 
 /// Current runtime eavesdrop state, if the loop has started.
-#[allow(dead_code)]
 pub async fn is_enabled() -> Option<bool> {
     match SHARED_STATE.get() {
         Some(state) => Some(state.read().await.enabled),

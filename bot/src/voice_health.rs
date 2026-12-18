@@ -77,11 +77,6 @@ pub fn reset_diagnostics(guild_id: u64) {
     HEALTH.lock().unwrap().diagnostics.remove(&guild_id);
 }
 
-/// Same as [`reset_diagnostics`] for call sites that do not know the guild.
-#[allow(dead_code)]
-pub fn reset_all_diagnostics() {
-    HEALTH.lock().unwrap().diagnostics.clear();
-}
 
 /// Install (once per `Call`) the songbird handlers that surface voice
 /// connection problems in the log.

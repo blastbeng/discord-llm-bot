@@ -113,6 +113,23 @@ impl BotError {
         )
     }
 
+    /// Stable type key used to aggregate error statistics without conflating
+    /// different messages of the same variant.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            BotError::Database(_) => "database",
+            BotError::TtsService { .. } => "tts",
+            BotError::VoiceConnection(_) => "voice_connection",
+            BotError::PermissionError(_) => "permission",
+            BotError::Configuration(_) => "configuration",
+            BotError::ExternalApi { .. } => "external_api",
+            BotError::FileError(_) => "file",
+            BotError::CommandError { .. } => "command",
+            BotError::RateLimitExceeded { .. } => "rate_limit",
+            BotError::UnexpectedError { .. } => "unexpected",
+        }
+    }
+
     /// Get error context for logging and monitoring
     pub fn get_context(&self) -> String {
         match self {
@@ -183,161 +200,6 @@ impl fmt::Display for ErrorSeverity {
     }
 }
 
-/// Logging utility for structured logging with context
-pub struct Logger;
-
-#[allow(dead_code)]
-impl Logger {
-    /// Log information message with context
-    pub fn info<T: fmt::Display>(context: &str, message: T) {
-        log::info!("[{}] {}", context, message);
-    }
-
-    /// Log warning message with optional details
-    pub fn warn<T: fmt::Display>(context: &str, message: T, details: Option<&str>) {
-        if let Some(detail) = details {
-            log::warn!(
-                "[{}] {}: {}",
-                context,
-                message,
-                detail
-            );
-        } else {
-            log::warn!("[{}] {}", context, message);
-        }
-    }
-
-    /// Log error with stack trace information
-    pub fn error<T: fmt::Display>(context: &str, error: T) {
-        log::error!("[{}] ERROR: {}", context, error);
-    }
-
-    /// Log debug message with detailed information
-    pub fn debug<T: fmt::Display>(context: &str, message: T) {
-        log::debug!("[{}] {}", context, message);
-    }
-
-    /// Create a structured log entry for command execution
-    pub fn log_command_execution(
-        user_id: u64,
-        command: &str,
-        parameters: Option<&serde_json::Value>,
-        duration_ms: u64,
-        success: bool,
-    ) {
-        let status = if success { "SUCCESS" } else { "FAILED" };
-        let params_summary = parameters.map(|p| p.to_string()).unwrap_or_default();
-
-        log::info!(
-            "[COMMAND_EXECUTION] user={}, command={}, duration={}ms, status={}, parameters={}",
-            user_id,
-            command,
-            duration_ms,
-            status,
-            params_summary
-        );
-    }
-
-    /// Log performance metrics with key measurements
-    pub fn log_performance(
-        metric_name: &str,
-        value: f64,
-        unit: &str,
-        context: Option<&str>,
-    ) {
-        let ctx = context.unwrap_or("GENERAL");
-        log::info!(
-            "[PERFORMANCE] {}={:.2}{} [{}] ",
-            metric_name,
-            value,
-            unit,
-            ctx
-        );
-    }
-
-    /// Log system resource usage metrics
-    pub fn log_resources(cpu_usage: f64, memory_usage: f64, active_connections: u32) {
-        log::info!(
-            "[SYSTEM_RESOURCES] CPU: {:.1}%, Memory: {:.1}%, Connections: {}",
-            cpu_usage,
-            memory_usage,
-            active_connections
-        );
-    }
-
-    /// Log TTS operation with voice details
-    pub fn log_tts_operation(voice: &str, operation: &str, duration_ms: u64, success: bool) {
-        let status = if success { "SUCCESS" } else { "COMPLETED_WITH_WARNINGS" };
-        Self::info(
-            format!("TTS-{}", voice).as_str(),
-            format!(
-                "{} completed in {}ms (status: {})",
-                operation,
-                duration_ms,
-                status
-            ),
-        );
-    }
-
-    /// Log database operations with query details
-    pub fn log_database_operation(
-        operation_type: &str,
-        table: &str,
-        records_affected: u64,
-        execution_time_ms: u64,
-    ) {
-        Self::info(
-            "DATABASE",
-            format!(
-                "{} on {} - Records affected: {}, Execution time: {}ms",
-                operation_type,
-                table,
-                records_affected,
-                execution_time_ms
-            ),
-        );
-    }
-
-    /// Log cache operations and hit/miss statistics
-    pub fn log_cache_operation(
-        cache_name: &str,
-        operation: &str,
-        hits: u64,
-        misses: u64,
-        hit_rate: f64,
-    ) {
-        Self::info(
-            format!("CACHE-{}", cache_name).as_str(),
-            format!(
-                "{} - Hits: {}, Misses: {}, Hit Rate: {:.1}%",
-                operation, hits, misses, hit_rate * 100.0
-            ),
-        );
-    }
-
-    /// Log external API interactions with response details
-    pub fn log_api_interaction(
-        api_name: &str,
-        endpoint: &str,
-        status_code: u16,
-        latency_ms: u64,
-        success: bool,
-    ) {
-        let status = if success { "SUCCESS" } else { "PARTIAL_SUCCESS" };
-        Self::info(
-            api_name,
-            format!(
-                "{} - Endpoint: {}, Status: {} ({}ms), Result: {}",
-                api_name,
-                endpoint,
-                status_code,
-                latency_ms,
-                status
-            ),
-        );
-    }
-}
-
 /// Error tracking and statistics collection
 pub struct ErrorTracker {
     total_errors: std::sync::atomic::AtomicU64,
@@ -361,10 +223,9 @@ impl ErrorTracker {
         // Update total error count
         self.total_errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-        // Track errors by type
+        // Track errors by stable variant type (not by formatted message)
         let mut errors_by_type = self.errors_by_type.lock().unwrap();
-        let error_type = format!("{:?}", error);
-        *errors_by_type.entry(error_type).or_insert(0) += 1;
+        *errors_by_type.entry(error.kind().to_string()).or_insert(0) += 1;
 
         // Store recent error for monitoring
         let mut recent_errors = self.recent_errors.lock().unwrap();
@@ -413,6 +274,45 @@ impl ErrorTracker {
             .filter(|(timestamp, _)| *timestamp >= cutoff)
             .cloned()
             .collect()
+    }
+
+    /// Short human-readable summary of errors grouped by type.
+    pub fn breakdown_summary(&self) -> String {
+        let errors_by_type = self.errors_by_type.lock().unwrap();
+        if errors_by_type.is_empty() {
+            return String::new();
+        }
+        let mut entries: Vec<(&String, &u64)> = errors_by_type.iter().collect();
+        entries.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        entries
+            .into_iter()
+            .map(|(kind, count)| format!("{}: {}", kind, count))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracks_errors_by_variant_and_window() {
+        let tracker = ErrorTracker::new();
+        tracker.record_error(&BotError::Database("a".to_string()));
+        tracker.record_error(&BotError::Database("b".to_string()));
+        tracker.record_error(&BotError::TtsService {
+            message: "x".to_string(),
+            voice: "Google".to_string(),
+            fallback: false,
+        });
+        assert_eq!(tracker.total_count(), 3);
+        let stats = tracker.get_statistics();
+        assert_eq!(stats["errors_by_type"]["database"], 2);
+        assert_eq!(stats["errors_by_type"]["tts"], 1);
+        assert_eq!(tracker.get_recent_errors(1).len(), 3);
+        let summary = tracker.breakdown_summary();
+        assert!(summary.contains("database: 2"));
     }
 }
 

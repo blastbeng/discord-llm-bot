@@ -41,9 +41,6 @@ const TICK_SAMPLE_RATE: u32 = 48000;
 /// Shared sink collecting the target user's PCM while the recording session
 /// is active.
 pub struct RecordSink {
-    /// UserId string form of the recording target (kept for logging).
-    #[allow(dead_code)]
-    pub target_user: String,
     /// Mono f32 samples accumulated so far.
     pub samples: std::sync::Mutex<Vec<f32>>,
     /// Set when the collector decides recording is over.
@@ -168,7 +165,6 @@ impl SongbirdEventHandler for ListenerHandler {
                         .entry(*user_id)
                         .or_insert_with(|| {
                             Arc::new(RecordSink {
-                                target_user: user_id.to_string(),
                                 samples: std::sync::Mutex::new(Vec::new()),
                                 done: AtomicBool::new(false),
                                 deadline: self.deadline,

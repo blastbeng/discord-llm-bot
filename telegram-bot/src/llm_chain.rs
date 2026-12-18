@@ -63,7 +63,7 @@
 //! 4096 tokens) and is never charged to the model's record.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -347,38 +347,8 @@ fn state() -> MutexGuard<'static, State> {
 
 // ── HTTP ────────────────────────────────────────────────────────────────────
 
-/// A reqwest DNS resolver that resolves hostnames to IPv4 addresses only.
-/// See `tts.rs` `Ipv4OnlyResolver` for the rationale: Docker bridge containers
-/// have no IPv6 connectivity, but DNS still returns IPv6 addresses, which makes
-/// connections unreliable.
-#[derive(Clone)]
-struct Ipv4OnlyResolver;
-
-impl reqwest::dns::Resolve for Ipv4OnlyResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        Box::pin(async move {
-            let host = name.as_str().to_string();
-            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .collect();
-            let ipv4: Vec<std::net::SocketAddr> =
-                addrs.iter().filter(|a| a.is_ipv4()).copied().collect();
-            let chosen: Vec<std::net::SocketAddr> = if ipv4.is_empty() { addrs } else { ipv4 };
-            let iter: Box<dyn Iterator<Item = std::net::SocketAddr> + Send> =
-                Box::new(chosen.into_iter());
-            Ok(iter)
-        })
-    }
-}
-
 fn client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .dns_resolver(Arc::new(Ipv4OnlyResolver))
-            .build()
-            .expect("Failed to build the LLM gateway client")
-    })
+    crate::http::shared_client()
 }
 
 // ── Requests ────────────────────────────────────────────────────────────────

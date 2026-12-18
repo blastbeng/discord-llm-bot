@@ -210,23 +210,26 @@ pub async fn insert_sentence(pool: &SqlitePool, sentence: &str) -> Result<(), sq
     Ok(())
 }
 
-pub async fn select_all_sentence(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
-    log::debug!("select_all_sentence: fetching all sentences");
-    
-    // Return all sentences in a randomized order. Callers pick a random entry
-    // (e.g. via `slice::choose`), so the order here only needs to avoid any
-    // bias — a plain random sort is what the old comment's "weighted random"
-    // actually produced in practice. SQLite's RANDOM() returns a large signed
-    // integer, not a float in [0,1), so weighting it against usage_count was
-    // never meaningful; a uniform random order is simpler and honest.
-    let rows = sqlx::query_scalar::<_, String>(
-        "SELECT sentence FROM sentences ORDER BY RANDOM()"
+/// Fetch one random sentence without loading the whole table in memory.
+pub async fn select_random_sentence(pool: &SqlitePool) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT sentence FROM sentences ORDER BY RANDOM() LIMIT 1",
     )
-    .fetch_all(pool)
-    .await?;
+    .fetch_optional(pool)
+    .await
+}
 
-    log::debug!("select_all_sentence: retrieved {} sentences", rows.len());
-    Ok(rows)
+/// Fetch up to `limit` random sentences (used as bounded /ask context).
+pub async fn select_random_sentences(
+    pool: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT sentence FROM sentences ORDER BY RANDOM() LIMIT ?",
+    )
+    .bind(limit.max(0))
+    .fetch_all(pool)
+    .await
 }
 
 /// Fetch sentences ordered by least-used first, for the background generator.
@@ -247,22 +250,12 @@ pub async fn select_sentences_for_generation(pool: &SqlitePool) -> Result<Vec<St
     Ok(rows)
 }
 
-pub async fn select_like_sentence(pool: &SqlitePool, text: &str) -> Result<Vec<String>, sqlx::Error> {
-    log::debug!("select_like_sentence: searching for pattern '%{}%'", text);
-    
-    // Search sentences with case-insensitive LIKE query and ordering by relevance.
-    // The CASE differentiates exact matches (rank 0) from partial matches (rank 1),
-    // so sentences equal to the search text appear first, followed by those that
-    // merely contain it as a substring.
-    // usage_count ASC (least-used first) prefers sentences that haven't been
-    // spoken as often, improving variety. (This is a real ordering, unlike
-    // select_all_sentence which just randomizes the full set.)
-    //
-    // Escape LIKE wildcards in the user's search text. SQLite treats '%' as "any
-    // sequence" and '_' as "any single character" in LIKE patterns, so without
-    // escaping a search for "100% real" or "a_b" would match unrelated sentences.
-    // We treat the user's input literally by escaping the wildcards and the escape
-    // character itself, then use the ESCAPE clause so they match only themselves.
+/// Fetch one random sentence matching a literal search text (LIKE wildcards
+/// escaped), without loading all matches into memory.
+pub async fn select_random_like_sentence(
+    pool: &SqlitePool,
+    text: &str,
+) -> Result<Option<String>, sqlx::Error> {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
         if c == '\\' || c == '%' || c == '_' {
@@ -271,28 +264,19 @@ pub async fn select_like_sentence(pool: &SqlitePool, text: &str) -> Result<Vec<S
         escaped.push(c);
     }
     let pattern = format!("%{}%", escaped);
-    let rows = sqlx::query_scalar::<_, String>(
-        "SELECT sentence FROM sentences 
+    let row = sqlx::query_scalar::<_, String>(
+        "SELECT sentence FROM sentences
          WHERE sentence LIKE ? ESCAPE '\\' COLLATE NOCASE
-         ORDER BY 
-            CASE 
-                WHEN sentence = ? COLLATE NOCASE THEN 0 
-                ELSE 1 
-            END,
-            usage_count ASC, created_at ASC"
+         ORDER BY RANDOM()
+         LIMIT 1",
     )
     .bind(&pattern)
-    .bind(text)
-    .fetch_all(pool)
+    .fetch_optional(pool)
     .await?;
-
-    log::debug!("select_like_sentence: found {} matching sentences", rows.len());
-    
-    if rows.is_empty() {
-        log::warn!("select_like_sentence: no sentences found matching pattern '{}'", text);
+    if row.is_none() {
+        log::warn!("select_random_like_sentence: no sentences found matching pattern '{}'", text);
     }
-    
-    Ok(rows)
+    Ok(row)
 }
 
 pub async fn populate_db_if_empty(pool: &SqlitePool) -> Result<(), sqlx::Error> {

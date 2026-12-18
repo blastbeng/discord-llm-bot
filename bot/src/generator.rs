@@ -35,20 +35,23 @@ pub async fn run_background_generator(pool: SqlitePool) {
                 log::debug!("Background generator: processing {} sentences", sentences.len());
                 
                 'outer: for sentence in sentences {
+                    // Google TTS rejects/fails on sentences longer than ~200
+                    // chars; the same truncation used by /random, /ask, etc.
+                    let tts_text = truncate_tts_text(&sentence);
                     for voice in voices.iter() {
                         if generated_count >= 6 {
                             break 'outer;
                         }
                         
-                        let file_path = tts::get_file_path(voice, &sentence);
+                        let file_path = tts::get_file_path(voice, &tts_text);
                         if !tokio::fs::try_exists(&file_path).await.unwrap_or(false) {
                             log::info!(
                                 "Generating TTS for: '{}' with voice: '{}'",
-                                truncate_string(&sentence, 50),
+                                truncate_string(&tts_text, 50),
                                 voice
                             );
                             
-                            match tts::get_or_generate_tts_with_effect(&sentence, voice, "none").await {
+                            match tts::get_or_generate_tts_with_effect(&tts_text, voice, "none").await {
                                 Ok(_) => {
                                     generated_count += 1;
                                 }
@@ -96,6 +99,17 @@ pub async fn run_background_generator(pool: SqlitePool) {
     }
 }
 
+/// Truncate a sentence to the Google TTS safe length (200 chars), matching
+/// the truncation used by the voice commands.
+fn truncate_tts_text(s: &str) -> String {
+    if s.chars().count() > 200 {
+        let truncated: String = s.chars().take(200).collect();
+        format!("{truncated}...")
+    } else {
+        s.to_string()
+    }
+}
+
 /// Truncate long strings for better logging readability.
 /// Uses char-boundary-safe truncation to avoid panicking on multibyte
 /// UTF-8 characters (e.g., Italian accented letters à, è, ì, ò, ù).
@@ -105,5 +119,20 @@ fn truncate_string(s: &str, max_length: usize) -> String {
     } else {
         let truncated: String = s.chars().take(max_length).collect();
         format!("{truncated}...")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_tts_text;
+
+    #[test]
+    fn truncates_long_unicode_sentences_safely() {
+        let long = "àèìòù".repeat(50); // 250 chars
+        let out = truncate_tts_text(&long);
+        assert_eq!(out.chars().filter(|c| *c != '.').count(), 200);
+        assert!(out.ends_with("..."));
+        let short = "ciao àèìòù";
+        assert_eq!(truncate_tts_text(short), short);
     }
 }

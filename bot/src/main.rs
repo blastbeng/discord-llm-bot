@@ -3,6 +3,7 @@ mod auto_join;
 mod audio_effects;
 mod error;
 mod generator;
+mod http;
 mod lang;
 mod llm;
 mod llm_chain;
@@ -14,7 +15,7 @@ mod voice_eavesdrop;
 mod voice_health;
 mod voice_mute;
 mod voice_timeout;
-use error::{ErrorTracker, Logger};
+use error::{BotError, ErrorTracker};
 use poise::serenity_prelude as serenity;
 use poise::serenity_prelude::Mentionable;
 use rand::seq::SliceRandom;
@@ -66,20 +67,43 @@ pub struct TrackMeta {
     pub artist: String,
 }
 
-static TRACK_METAS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, TrackMeta>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+const MAX_TRACK_METAS: usize = 500;
+
+#[derive(Default)]
+struct TrackMetaStore {
+    entries: std::collections::HashMap<String, TrackMeta>,
+    order: std::collections::VecDeque<String>,
+}
+
+static TRACK_METAS: std::sync::LazyLock<std::sync::Mutex<TrackMetaStore>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(TrackMetaStore::default()));
+
+/// Insert/update metadata evicting only the oldest entry, never clearing the
+/// whole map (which would erase metadata for currently-playing/queued tracks).
+fn insert_track_meta(store: &mut TrackMetaStore, uuid: String, meta: TrackMeta) {
+    if store.entries.contains_key(&uuid) {
+        store.entries.insert(uuid, meta);
+        return;
+    }
+    while store.entries.len() >= MAX_TRACK_METAS {
+        if let Some(oldest) = store.order.pop_front() {
+            store.entries.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+    store.order.push_back(uuid.clone());
+    store.entries.insert(uuid, meta);
+}
 
 pub fn register_track_meta(
     track: &songbird::tracks::TrackHandle,
     title: impl Into<String>,
     artist: impl Into<String>,
 ) {
-    let mut metas = TRACK_METAS.lock().unwrap();
-    if metas.len() > 500 {
-        metas.clear();
-    }
-    metas.insert(
+    let mut store = TRACK_METAS.lock().unwrap();
+    insert_track_meta(
+        &mut store,
         track.uuid().to_string(),
         TrackMeta {
             title: title.into(),
@@ -92,6 +116,7 @@ pub fn track_meta(track: &songbird::tracks::TrackHandle) -> Option<TrackMeta> {
     TRACK_METAS
         .lock()
         .unwrap()
+        .entries
         .get(&track.uuid().to_string())
         .cloned()
 }
@@ -153,6 +178,164 @@ pub fn attach_temp_cleanup(track: &songbird::tracks::TrackHandle, path: &str) {
         songbird::events::Event::Track(songbird::events::TrackEvent::Error),
         TempFileCleanup(path.to_string()),
     );
+}
+
+/// Whether a file's age makes it eligible for periodic orphan cleanup.
+fn should_remove_by_age(age: std::time::Duration, max_age: std::time::Duration) -> bool {
+    age >= max_age
+}
+
+fn temp_max_age() -> std::time::Duration {
+    let hours: u64 = env::var("TMP_MAX_AGE_HOURS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(24);
+    std::time::Duration::from_secs(hours * 3600)
+}
+
+fn audio_cache_max_age() -> Option<std::time::Duration> {
+    let days: u64 = env::var("AUDIO_CACHE_MAX_AGE_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    if days == 0 {
+        None
+    } else {
+        Some(std::time::Duration::from_secs(days * 24 * 3600))
+    }
+}
+
+fn audio_cache_max_files() -> usize {
+    env::var("AUDIO_CACHE_MAX_FILES")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(5000)
+}
+
+/// Remove old files under `root` (recursively), skipping files still
+/// referenced by an active Play token. Returns the number of deleted files.
+async fn cleanup_dir_by_age(root: &std::path::Path, max_age: std::time::Duration) -> usize {
+    let mut removed = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut entries = match tokio::fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let meta = match entry.metadata().await {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let modified = meta
+                .modified()
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let age = std::time::SystemTime::now()
+                .duration_since(modified)
+                .unwrap_or_default();
+            if !should_remove_by_age(age, max_age) {
+                continue;
+            }
+            let path_str = path.to_string_lossy().to_string();
+            if path_has_active_play_token(&path_str) {
+                continue;
+            }
+            if tokio::fs::remove_file(&path).await.is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Enforce an optional age limit and file-count cap on `audios/` without
+/// touching files currently referenced by a Play token.
+async fn cleanup_audio_cache_once(
+    max_age: Option<std::time::Duration>,
+    max_files: usize,
+) -> usize {
+    let mut removed = 0usize;
+    if let Some(max_age) = max_age {
+        removed += cleanup_dir_by_age(std::path::Path::new("audios"), max_age).await;
+    }
+    if max_files > 0 {
+        let mut entries = match tokio::fs::read_dir("audios").await {
+            Ok(e) => e,
+            Err(_) => return removed,
+        };
+        let mut files: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "mp3") {
+                let modified = entry
+                    .metadata()
+                    .await
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                files.push((path, modified));
+            }
+        }
+        if files.len() > max_files {
+            files.sort_by_key(|(_, t)| *t);
+            let to_remove = files.len() - max_files;
+            for (path, _) in files.into_iter().take(to_remove) {
+                let path_str = path.to_string_lossy().to_string();
+                if path_has_active_play_token(&path_str) {
+                    continue;
+                }
+                if tokio::fs::remove_file(&path).await.is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
+/// Background periodic cleanup for orphaned temporary and cached audio.
+async fn cleanup_orphan_files_loop() {
+    let interval_secs: u64 = env::var("TMP_CLEANUP_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|v| *v >= 60)
+        .unwrap_or(3600);
+    loop {
+        {
+            let now = std::time::Instant::now();
+            let mut tokens = PLAY_TOKENS.lock().unwrap();
+            prune_play_tokens(&mut tokens, now);
+        }
+        let temp_dir = env::var("TMP_DIR").unwrap_or_else(|_| "/tmp/discord-llm-bot".to_string());
+        if tokio::fs::metadata(&temp_dir)
+            .await
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+        {
+            let removed = cleanup_dir_by_age(
+                std::path::Path::new(&temp_dir),
+                temp_max_age(),
+            )
+            .await;
+            if removed > 0 {
+                log::info!("cleanup: removed {} orphan temp file(s) from {}", removed, temp_dir);
+            }
+        }
+        let removed_audio = cleanup_audio_cache_once(audio_cache_max_age(), audio_cache_max_files()).await;
+        if removed_audio > 0 {
+            log::info!("cleanup: removed {} old audio cache file(s)", removed_audio);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+    }
 }
 
 /// Schedule a long fallback deletion so a generated temp file that is never
@@ -230,6 +413,24 @@ fn permanent_cache_path_from_temp(temp_path: &str) -> Option<String> {
         .find_map(|effect| before_hash.strip_suffix(effect))
         .unwrap_or(before_hash);
     Some(format!("audios/{}_{}.mp3", voice, hash))
+}
+
+/// Strict check for a plain (no effect, no clone) Google cache file:
+/// `Google_<32 hex>.mp3`. Legacy effect files and clone files are rejected.
+fn is_plain_google_cache_file(path: &str) -> bool {
+    let Some(filename) = std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+    else {
+        return false;
+    };
+    let Some(stem) = filename.strip_suffix(".mp3") else {
+        return false;
+    };
+    let Some((voice, hash)) = stem.rsplit_once('_') else {
+        return false;
+    };
+    voice == "Google" && hash.len() == 32 && hash.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Standard Play/Stop button row used by every TTS reply.
@@ -379,10 +580,7 @@ pub type Context<'a> = poise::Context<'a, Data, Error>;
 /// hanging on the shared no-timeout TTS client.
 async fn update_presence_from_steam(ctx: &serenity::Context) -> bool {
     let url = "https://steamspy.com/api.php?request=top100in2weeks";
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .expect("Failed to build presence HTTP client");
+    let client = crate::http::client_with_timeout(10);
     match client.get(url).send().await {
         Ok(resp) => {
             match resp.json::<serde_json::Value>().await {
@@ -1085,6 +1283,7 @@ async fn speak(
         Ok(result) => result,
         Err(e) => {
             log::error!("TTS generation failed: {}", e);
+            ctx.data().error_tracker.record_error(&BotError::tts_error(&e.to_string(), &actual_voice, false));
             let error_msg = &ctx.data().lang.tts_error_google;
             reply_edit(ctx, &reply, (error_msg).to_string()).await;
             return Ok(());
@@ -1234,13 +1433,11 @@ async fn random(
                 let path = entry.path();
                 if path.extension().is_some_and(|ext| ext == "mp3") {
                     if let Some(s) = path.to_str() {
-                        // This shortcut only serves Google-voice cache files —
-                        // the voice here was already resolved to a built-in
-                        // (see voice_is_builtin above), but exclude clone cache
-                        // files anyway for safety: they are
-                        // "clone|Name_hash.mp3" (legacy sidecar-written) or
-                        // "clone_Name_hash.mp3" (bot-written plain names).
-                        if !s.contains("clone|") && !s.contains("clone_") {
+                        // This shortcut only serves plain Google cache files
+                        // named exactly "Google_<32-hex>.mp3"; effect variants
+                        // ("Google_demon_<hash>.mp3") and clone files are
+                        // excluded by the strict name check.
+                        if is_plain_google_cache_file(s) {
                             mp3_files.push(s.to_string());
                         }
                     }
@@ -1381,6 +1578,7 @@ async fn random(
         Ok(result) => result,
         Err(e) => {
             log::error!("TTS generation failed: {}", e);
+            ctx.data().error_tracker.record_error(&BotError::tts_error(&e.to_string(), &actual_voice, false));
             let error_msg = &ctx.data().lang.tts_error_google;
             reply_edit(ctx, &reply, (error_msg).to_string()).await;
             return Ok(());
@@ -1530,6 +1728,7 @@ async fn ask(
         Ok(response) => response,
         Err(e) => {
             log::error!("[GUILDID : {}] ask - LLM failed: {}", guild_id, e);
+            ctx.data().error_tracker.record_error(&BotError::api_error("llm", &e, None));
             reply_edit(ctx, &reply, (&ctx.data().lang.ask_error).to_string()).await;
             return Ok(());
         }
@@ -1600,6 +1799,7 @@ async fn ask(
         Ok(result) => result,
         Err(e) => {
             log::error!("ask: TTS generation failed: {}", e);
+            ctx.data().error_tracker.record_error(&BotError::tts_error(&e.to_string(), &actual_voice, false));
             let error_msg = &ctx.data().lang.tts_error_google;
             reply_edit(ctx, &reply, (error_msg).to_string()).await;
             return Ok(());
@@ -1726,6 +1926,7 @@ async fn translate(
         Ok(response) => response,
         Err(e) => {
             log::error!("[GUILDID : {}] translate - LLM failed: {}", guild_id, e);
+            ctx.data().error_tracker.record_error(&BotError::api_error("llm", &e, None));
             reply_edit(ctx, &reply, (&ctx.data().lang.ask_error).to_string()).await;
             return Ok(());
         }
@@ -1772,6 +1973,7 @@ async fn translate(
         Ok(result) => result,
         Err(e) => {
             log::error!("translate: TTS generation failed: {}", e);
+            ctx.data().error_tracker.record_error(&BotError::tts_error(&e.to_string(), &actual_voice, false));
             let error_msg = &ctx.data().lang.tts_error_google;
             reply_edit(ctx, &reply, (error_msg).to_string()).await;
             return Ok(());
@@ -1876,10 +2078,7 @@ async fn joke(
     // language via the LLM when needed (see below).
     // Filter out nsfw, religious, political, racist, sexist, explicit categories
     let joke_url = "https://v2.jokeapi.dev/joke/Any?lang=en&safe-mode&type=twopart&format=json";
-    let joke_client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("Failed to build JokeAPI client: {}", e))?;
+    let joke_client = crate::http::client_with_timeout(15);
     let mut joke_text = match joke_client.get(joke_url).send().await {
         Ok(resp) => {
             if !resp.status().is_success() {
@@ -1979,6 +2178,7 @@ async fn joke(
         Ok(result) => result,
         Err(e) => {
             log::error!("joke: TTS generation failed: {}", e);
+            ctx.data().error_tracker.record_error(&BotError::tts_error(&e.to_string(), &actual_voice, false));
             let error_msg = &ctx.data().lang.tts_error_google;
             reply_edit(ctx, &reply, (error_msg).to_string()).await;
             return Ok(());
@@ -2088,7 +2288,7 @@ async fn stats(ctx: Context<'_>) -> Result<(), Error> {
         ctx.data().lang.not_configured.clone()
     };
 
-    let embed = serenity::CreateEmbed::new()
+    let mut embed = serenity::CreateEmbed::new()
         .title(&ctx.data().lang.stats_title)
         .color(0x57F287)
         .field(&ctx.data().lang.stats_database, db_stats, false)
@@ -2098,6 +2298,22 @@ async fn stats(ctx: Context<'_>) -> Result<(), Error> {
         .field(&ctx.data().lang.stats_ram, format!("{:.1}%", ram_usage), true)
         .field(&ctx.data().lang.stats_llm, llm_status, true)
         .field(&ctx.data().lang.stats_errors, ctx.data().error_tracker.total_count().to_string(), true);
+    let breakdown = ctx.data().error_tracker.breakdown_summary();
+    if !breakdown.is_empty() {
+        embed = embed.field(&ctx.data().lang.stats_error_breakdown, clip_label(&breakdown, 1024), false);
+    }
+    let recent: Vec<String> = ctx
+        .data()
+        .error_tracker
+        .get_recent_errors(24)
+        .into_iter()
+        .rev()
+        .take(5)
+        .map(|(_ts, err)| clip_label(&format!("[{}] {}", err.kind(), err), 180))
+        .collect();
+    if !recent.is_empty() {
+        embed = embed.field(&ctx.data().lang.stats_recent_errors, recent.join("\n"), false);
+    }
 
     ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true)).await?;
     Ok(())
@@ -2378,7 +2594,6 @@ async fn clone(
 
         let ssrc_map: voice_capture::SsrcMap = Default::default();
         sink = std::sync::Arc::new(voice_capture::RecordSink {
-            target_user: user.to_string(),
             samples: std::sync::Mutex::new(Vec::new()),
             done: std::sync::atomic::AtomicBool::new(false),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(voice_capture::MAX_RECORD_SECS),
@@ -2726,28 +2941,33 @@ async fn audio(
     // from overwriting each other's temp file while playback is in progress.
     let file_path = format!("{}/{}_{}", temp_dir, uuid::Uuid::new_v4(), safe_filename);
     
-    // Download the attachment with proper error handling. Use a bounded
-    // timeout so a slow Discord CDN doesn't stall the command indefinitely.
-    let download_client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-    {
-        Ok(client) => client,
-        Err(e) => {
-            log::error!("[GUILDID : {}] audio - failed to build download client: {}", guild_id, e);
-            reply_edit(ctx, &reply, ctx.data().lang.audio_download_failed.clone()).await;
-            return Ok(());
-        }
-    };
+    // Download the attachment with proper error handling. Use the shared
+    // IPv4-only client and enforce the size cap while streaming as well as on
+    // the declared size (above).
+    let download_client = crate::http::client_with_timeout(30);
     let bytes = match download_client.get(&audio.url).send().await {
-        Ok(resp) => match resp.bytes().await {
-            Ok(b) => b.to_vec(),
-            Err(e) => {
-                log::error!("[GUILDID : {}] audio - failed to read attachment bytes: {}", guild_id, e);
-                reply_edit(ctx, &reply, ctx.data().lang.audio_download_failed.clone()).await;
+        Ok(resp) => {
+            let declared = resp.content_length();
+            if declared.is_some_and(|len| len as usize > max_size_bytes as usize) {
+                log::warn!("[GUILDID : {}] audio - content-length exceeds limit: {:?}", guild_id, declared);
+                let msg = ctx.data().lang.file_too_large.replacen("{}", &max_size_mb.to_string(), 1);
+                reply_edit(ctx, &reply, msg).await;
                 return Ok(());
             }
-        },
+            match read_response_capped(resp, max_size_bytes as usize).await {
+                Ok(b) => b,
+                Err("too_large") => {
+                    let msg = ctx.data().lang.file_too_large.replacen("{}", &max_size_mb.to_string(), 1);
+                    reply_edit(ctx, &reply, msg).await;
+                    return Ok(());
+                }
+                Err(_) => {
+                    log::error!("[GUILDID : {}] audio - failed to read attachment bytes", guild_id);
+                    reply_edit(ctx, &reply, ctx.data().lang.audio_download_failed.clone()).await;
+                    return Ok(());
+                }
+            }
+        }
         Err(e) => {
             log::error!("[GUILDID : {}] audio - failed to download attachment: {}", guild_id, e);
             reply_edit(ctx, &reply, ctx.data().lang.audio_download_failed.clone()).await;
@@ -2772,9 +2992,14 @@ async fn audio(
         return Ok(());
     }
 
+    // Register cleanup immediately after the file exists so a playback
+    // failure can never leave an orphan in TMP_DIR.
+    schedule_temp_fallback_cleanup(&file_path, 6 * 60 * 60);
+
     // Play audio using Songbird's built-in FFmpeg decoder
     if let Err(e) = play_audio_with_ffmpeg_pipe(&ctx, &file_path, "Custom Audio").await {
         log::error!("[GUILDID : {}] audio - playback failed: {}", guild_id, e);
+        cleanup_temp_audio_if_unreferenced(&file_path).await;
         reply_edit(ctx, &reply, ctx.data().lang.bot_not_ready.clone()).await;
         return Ok(());
     }
@@ -2804,10 +3029,6 @@ async fn audio(
         }
     }
 
-    // The track's End/Error event removes the temp file as soon as playback
-    // finishes; keep a long fallback timer in case the track is never played.
-    schedule_temp_fallback_cleanup(&file_path, 6 * 60 * 60);
-
     Ok(())
 }
 
@@ -2816,32 +3037,34 @@ async fn audio(
 fn soundboard_view(
     session: &soundboard::SoundboardSession,
     session_id: &str,
+    lang: &lang::Lang,
 ) -> (serenity::CreateEmbed, Vec<serenity::CreateActionRow>) {
     let total = session.items.len();
-    let total_pages = total.div_ceil(soundboard::PAGE_SIZE).max(1);
-    let page = session.page.min(total_pages - 1);
-    let start = page * soundboard::PAGE_SIZE;
-    let end = (start + soundboard::PAGE_SIZE).min(total);
+    let (page, start, end, total_pages) = soundboard::page_bounds(total, session.page);
 
     let mut desc = String::new();
     for (i, item) in session.items[start..end].iter().enumerate() {
         desc.push_str(&format!("**{}.** {}\n", i + 1, item.title));
     }
-    desc.push_str(&format!(
-        "\n*Risultati {}–{} di {} — pagina {}/{}*",
-        start + 1,
-        end,
-        total,
-        page + 1,
-        total_pages
-    ));
+    desc.push_str(
+        &lang
+            .sb_results_footer
+            .replacen("{}", &(start + 1).to_string(), 1)
+            .replacen("{}", &end.to_string(), 1)
+            .replacen("{}", &total.to_string(), 1)
+            .replacen("{}", &(page + 1).to_string(), 1)
+            .replacen("{}", &total_pages.to_string(), 1),
+    );
 
     let effect_label = if session.effect == "none" {
-        "nessuno".to_string()
+        lang.sb_effect_none.clone()
     } else {
         session.effect.clone()
     };
-    desc.push_str(&format!("\n🎛️ Effetto: **{}**", effect_label));
+    desc.push_str(&format!(
+        "\n{}",
+        lang.sb_effect_label.replacen("{}", &effect_label, 1)
+    ));
 
     let embed = serenity::CreateEmbed::new()
         .title(format!("🔊 Soundboard: {}", session.query))
@@ -2874,7 +3097,7 @@ fn soundboard_view(
         .style(serenity::ButtonStyle::Secondary)
         .disabled(page + 1 >= total_pages);
     let close = serenity::CreateButton::new(format!("sb:close:{}", session_id))
-        .label("✖ Chiudi")
+        .label(&lang.sb_close_button)
         .style(serenity::ButtonStyle::Danger);
 
     let rows = vec![
@@ -2903,7 +3126,11 @@ async fn soundboard(
     );
 
     if search.trim().is_empty() {
-        ctx.send(poise::CreateReply::default().content("Devi inserire una ricerca per usare la soundboard.").ephemeral(true)).await?;
+        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.sb_search_required).ephemeral(true)).await?;
+        return Ok(());
+    }
+    if search.trim().chars().count() > 200 {
+        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.sb_query_too_long).ephemeral(true)).await?;
         return Ok(());
     }
 
@@ -2958,7 +3185,7 @@ async fn soundboard(
     let (embed, rows) = {
         let sessions = ctx.data().soundboard_sessions.lock().unwrap();
         let session = sessions.get(&session_id).unwrap();
-        soundboard_view(session, &session_id)
+        soundboard_view(session, &session_id, &ctx.data().lang)
     };
 
     ctx.send(poise::CreateReply::default().embed(embed).components(rows).ephemeral(true)).await?;
@@ -2976,12 +3203,13 @@ async fn play_soundboard_item(
     url: &str,
     effect: &str,
 ) -> Result<String, String> {
+    let lang = &data.lang;
     // Resolve the user's current voice channel.
     let channel_id = ctx
         .cache
         .guild(guild_id)
         .and_then(|g| g.voice_states.get(&user_id).and_then(|vs| vs.channel_id))
-        .ok_or("Devi essere in un canale vocale".to_string())?;
+        .ok_or_else(|| lang.must_be_in_voice.clone())?;
 
     // Verify the bot has connect + speak permission in the target channel so a
     // permission failure gives a clear message instead of a silent failed join.
@@ -2995,7 +3223,7 @@ async fn play_soundboard_item(
         _ => false,
     };
     if !has_perms {
-        return Err("Il bot non ha il permesso di connettersi/parlare in quel canale.".to_string());
+        return Err(lang.sb_no_permission.clone());
     }
 
     // Connect the bot: join if disconnected, or switch if alone (never abandon
@@ -3028,7 +3256,7 @@ async fn play_soundboard_item(
                 })
                 .unwrap_or(0);
             if humans > 0 {
-                return Err("The bot is busy with other people in a voice channel. Use /join or wait.".to_string());
+                return Err(lang.sb_busy.clone());
             }
             // Switch channels.
             if let Some(handler) = manager.get(guild_id) {
@@ -3052,7 +3280,7 @@ async fn play_soundboard_item(
         None => false,
     };
     if !connected {
-        return Err("Could not connect to the voice channel. Try again.".to_string());
+        return Err(lang.sb_connect_failed.clone());
     }
 
     // The plain (no-effect) audio is cached in a dedicated TMP_DIR/soundboard
@@ -3063,17 +3291,14 @@ async fn play_soundboard_item(
     let cache_dir = format!("{}/soundboard", temp_dir);
     tokio::fs::create_dir_all(&cache_dir)
         .await
-        .map_err(|e| format!("Failed to create soundboard cache dir: {}", e))?;
+        .map_err(|e| lang.sb_cache_failed.replacen("{}", &e.to_string(), 1))?;
     let cache_path = format!("{}/{}.mp3", cache_dir, format!("{:x}", md5::compute(url.as_bytes())));
 
     // Ensure the plain audio is cached (download only on a cache miss, or when
     // the cached entry is not real audio — e.g. an error page a previous build
     // cached when the download was blocked).
     if !is_cached_audio(&cache_path).await {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .map_err(|e| format!("Failed to build download client: {}", e))?;
+        let client = crate::http::client_with_timeout(20);
         let resp = client
             .get(url)
             // MyInstants sits behind Cloudflare: the bare reqwest UA gets a 403
@@ -3082,30 +3307,29 @@ async fn play_soundboard_item(
             .header("User-Agent", "Mozilla/5.0 (discord-llm-bot soundboard)")
             .send()
             .await
-            .map_err(|e| format!("Failed to download sound: {}", e))?;
+            .map_err(|e| lang.sb_download_failed.replacen("{}", &e.to_string(), 1))?;
         let status = resp.status();
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| format!("Failed to read sound: {}", e))?
+            .map_err(|e| lang.sb_read_failed.replacen("{}", &e.to_string(), 1))?
             .to_vec();
         if !status.is_success() || !looks_like_audio(&bytes) {
             // Never cache a failed download — a cached block page would poison
             // every future click of this sound.
             let hint = if bytes.starts_with(b"<") {
-                " (site refused the download, try again later)"
+                lang.sb_download_refused_hint.as_str()
             } else {
                 ""
             };
-            return Err(format!(
-                "The sound download failed (HTTP {}{}).",
-                status.as_u16(),
-                hint
-            ));
+            return Err(lang
+                .sb_download_http
+                .replacen("{}", &status.as_u16().to_string(), 1)
+                .replacen("{}", hint, 1));
         }
         tokio::fs::write(&cache_path, &bytes)
             .await
-            .map_err(|e| format!("Failed to write sound: {}", e))?;
+            .map_err(|e| lang.sb_read_failed.replacen("{}", &e.to_string(), 1))?;
         // Keep the cache bounded by removing the oldest files if it grows too large.
         cap_soundboard_cache(&cache_dir, 150).await;
     }
@@ -3123,18 +3347,21 @@ async fn play_soundboard_item(
         );
         let bytes = tokio::fs::read(&cache_path)
             .await
-            .map_err(|e| format!("Failed to read cached sound: {}", e))?;
+            .map_err(|e| lang.sb_read_failed.replacen("{}", &e.to_string(), 1))?;
         crate::audio_effects::compress_and_save_mp3_with_effect(bytes, &temp_path, effect)
             .await
-            .map_err(|e| format!("Failed to apply effect: {}", e))?;
+            .map_err(|e| lang.sb_apply_effect_failed.replacen("{}", &e.to_string(), 1))?;
         (temp_path, true)
     };
 
     // Play with the guild's stored volume.
-    if let Some(handler) = manager.get(guild_id) {
+    let handler = manager
+        .get(guild_id)
+        .ok_or_else(|| lang.sb_connect_failed.clone())?;
+    {
         let mut h = handler.lock().await;
         if h.current_channel().is_none() {
-            return Err("Bot disconnected while playing.".to_string());
+            return Err(lang.sb_bot_disconnected.clone());
         }
         let source = songbird::input::File::new(play_path.clone());
         let track = play_with_volume(ctx, &mut h, source.into(), &data.volume, guild_id).await;
@@ -3145,7 +3372,7 @@ async fn play_soundboard_item(
         register_track_meta(&track, "Soundboard", "MyInstants");
     }
 
-    Ok("Playing soundboard sound.".to_string())
+    Ok(lang.sb_playing.clone())
 }
 
 /// Whether the cached sound file exists AND starts with a real audio
@@ -3234,24 +3461,14 @@ async fn toggle_eavesdrop(ctx: Context<'_>, enable: bool) -> Result<(), Error> {
     Ok(())
 }
 
-/// Disable voice eavesdropping at runtime (server admins only).
-#[poise::command(
-    slash_command,
-    user_cooldown = 5,
-    default_member_permissions = "ADMINISTRATOR",
-    required_permissions = "ADMINISTRATOR"
-)]
+/// Disable voice eavesdropping (server admins only).
+#[poise::command(slash_command, user_cooldown = 5)]
 async fn disable(ctx: Context<'_>) -> Result<(), Error> {
     toggle_eavesdrop(ctx, false).await
 }
 
-/// Enable voice eavesdropping at runtime (server admins only).
-#[poise::command(
-    slash_command,
-    user_cooldown = 5,
-    default_member_permissions = "ADMINISTRATOR",
-    required_permissions = "ADMINISTRATOR"
-)]
+/// Enable voice eavesdropping (server admins only).
+#[poise::command(slash_command, user_cooldown = 5)]
 async fn enable(ctx: Context<'_>) -> Result<(), Error> {
     toggle_eavesdrop(ctx, true).await
 }
@@ -3362,6 +3579,72 @@ struct RenameUserModal {
     #[placeholder = "Lascia vuoto per rimuovere il nickname (max 32 caratteri)"]
     #[max_length = 32]
     nickname: Option<String>,
+}
+
+/// Compute the bot's effective guild permissions from cache, falling back to
+/// a REST member+roles lookup when the cache lacks its member entry.
+async fn bot_has_guild_permissions(
+    ctx: &serenity::Context,
+    guild_id: serenity::GuildId,
+    required: serenity::Permissions,
+) -> bool {
+    let bot_id = ctx.cache.current_user().id;
+    if let Some(guild) = ctx.cache.guild(guild_id) {
+        if guild.owner_id == bot_id {
+            return true;
+        }
+        if let Some(member) = guild.members.get(&bot_id) {
+            if let Some(p) = member.permissions {
+                if p.administrator() || p.contains(required) {
+                    return true;
+                }
+            }
+            let member_roles: std::collections::HashSet<serenity::RoleId> =
+                member.roles.iter().copied().collect();
+            let perms: serenity::Permissions = guild
+                .roles
+                .values()
+                .filter(|role| {
+                    role.id == serenity::RoleId::new(guild_id.get())
+                        || member_roles.contains(&role.id)
+                })
+                .fold(serenity::Permissions::empty(), |acc, role| acc | role.permissions);
+            return perms.administrator() || perms.contains(required);
+        }
+    }
+    match ctx.http.get_member(guild_id, bot_id).await {
+        Ok(member) => {
+            if let Some(p) = member.permissions {
+                if p.administrator() || p.contains(required) {
+                    return true;
+                }
+            }
+            match ctx.http.get_guild_roles(guild_id).await {
+                Ok(roles) => {
+                    let member_roles: std::collections::HashSet<serenity::RoleId> =
+                        member.roles.iter().copied().collect();
+                    roles
+                        .iter()
+                        .filter(|role| {
+                            role.id == serenity::RoleId::new(guild_id.get())
+                                || member_roles.contains(&role.id)
+                        })
+                        .any(|role| {
+                            role.permissions.administrator()
+                                || role.permissions.contains(required)
+                        })
+                }
+                Err(e) => {
+                    log::warn!("bot_has_guild_permissions: role lookup failed: {}", e);
+                    false
+                }
+            }
+        }
+        Err(e) => {
+            log::warn!("bot_has_guild_permissions: member lookup failed: {}", e);
+            false
+        }
+    }
 }
 
 /// Map a Discord API error from a member action to a user-friendly language string.
@@ -3480,6 +3763,10 @@ async fn nickname(
         "[GUILDID : {}] nickname command invoked by user {} on {}: {:?}",
         guild_id, ctx.author().id, user.id, new_nickname
     );
+    if !bot_has_guild_permissions(ctx.serenity_context(), guild_id, serenity::Permissions::MANAGE_NICKNAMES).await {
+        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.member_missing_permissions).ephemeral(true)).await?;
+        return Ok(());
+    }
     let message = apply_member_nickname(
         ctx.http(),
         &ctx.data().lang,
@@ -3504,6 +3791,10 @@ async fn rename_user(
         return Ok(());
     };
     let lang = &ctx.data().lang;
+    if !bot_has_guild_permissions(ctx.serenity_context(), guild_id, serenity::Permissions::MANAGE_NICKNAMES).await {
+        ctx.send(poise::CreateReply::default().content(&lang.member_missing_permissions).ephemeral(true)).await?;
+        return Ok(());
+    }
     let member = match guild_id.member(ctx.http(), user.id).await {
         Ok(member) => member,
         Err(e) => {
@@ -3545,6 +3836,10 @@ async fn move_user(
         "[GUILDID : {}] move command invoked by user {} on {} -> {}",
         guild_id, ctx.author().id, user.id, channel.id
     );
+    if !bot_has_guild_permissions(ctx.serenity_context(), guild_id, serenity::Permissions::MOVE_MEMBERS).await {
+        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.member_missing_permissions).ephemeral(true)).await?;
+        return Ok(());
+    }
     let message = move_member_to_voice(
         ctx.cache(),
         ctx.http(),
@@ -3565,6 +3860,10 @@ async fn move_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<(), Er
         return Ok(());
     };
     let lang = &ctx.data().lang;
+    if !bot_has_guild_permissions(ctx.serenity_context(), guild_id, serenity::Permissions::MOVE_MEMBERS).await {
+        ctx.send(poise::CreateReply::default().content(&lang.member_missing_permissions).ephemeral(true)).await?;
+        return Ok(());
+    }
 
     let state = {
         ctx.cache().guild(guild_id).map(|guild| {
@@ -3663,6 +3962,10 @@ async fn disconnect_user(
         "[GUILDID : {}] disconnect command invoked by user {} on {}",
         guild_id, ctx.author().id, user.id
     );
+    if !bot_has_guild_permissions(ctx.serenity_context(), guild_id, serenity::Permissions::MOVE_MEMBERS).await {
+        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.member_missing_permissions).ephemeral(true)).await?;
+        return Ok(());
+    }
     let message = disconnect_member_from_voice(
         ctx.cache(),
         ctx.http(),
@@ -3685,6 +3988,10 @@ async fn disconnect_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<
         "[GUILDID : {}] disconnect menu invoked by user {} on {}",
         guild_id, ctx.author().id, user.id
     );
+    if !bot_has_guild_permissions(ctx.serenity_context(), guild_id, serenity::Permissions::MOVE_MEMBERS).await {
+        ctx.send(poise::CreateReply::default().content(&ctx.data().lang.member_missing_permissions).ephemeral(true)).await?;
+        return Ok(());
+    }
     let message = disconnect_member_from_voice(
         ctx.cache(),
         ctx.http(),
@@ -3856,6 +4163,34 @@ fn spawn_audit_embed(
     });
 }
 
+/// Resolve a user's display name, preferring the guild member cache (nick /
+/// guild-specific data) before the global user cache.
+fn member_display_name(
+    ctx: &serenity::Context,
+    guild_id: Option<serenity::GuildId>,
+    user_id: serenity::UserId,
+) -> Option<String> {
+    if let Some(guild) = guild_id.and_then(|gid| ctx.cache.guild(gid)) {
+        if let Some(member) = guild.members.get(&user_id) {
+            return Some(
+                member
+                    .nick
+                    .clone()
+                    .unwrap_or_else(|| {
+                        member
+                            .user
+                            .global_name
+                            .clone()
+                            .unwrap_or_else(|| member.user.name.clone())
+                    }),
+            );
+        }
+    }
+    ctx.cache
+        .user(user_id)
+        .map(|u| u.global_name.clone().unwrap_or_else(|| u.name.clone()))
+}
+
 /// Build a readable action description for a component interaction (no IDs).
 fn component_action_details(
     ctx: &serenity::Context,
@@ -3905,11 +4240,7 @@ fn component_action_details(
             .parse::<u64>()
             .ok()
             .map(serenity::UserId::new)
-            .and_then(|uid| {
-                ctx.cache
-                    .user(uid)
-                    .map(|u| u.global_name.clone().unwrap_or_else(|| u.name.clone()))
-            })
+            .and_then(|uid| member_display_name(ctx, component.guild_id, uid))
             .unwrap_or_else(|| "utente".to_string());
         let details = match destination {
             Some(channel) => format!("{} → {}", target, channel),
@@ -3920,26 +4251,41 @@ fn component_action_details(
     ("Interazione".to_string(), String::new())
 }
 
-/// Log component interactions (buttons/menus) to the audit channel.
+/// Log component interactions (buttons/menus) to the audit channel, including
+/// whether the allowlist authorized the interaction.
 fn log_component_usage(
     data: &Data,
     ctx: &serenity::Context,
     component: &serenity::ComponentInteraction,
+    allowed: bool,
 ) {
     let (action, details) = component_action_details(ctx, component);
     let user = &component.user;
-    let user_name = user.global_name.as_deref().unwrap_or(&user.name);
+    let user_name = component
+        .member
+        .as_ref()
+        .and_then(|m| m.nick.clone())
+        .unwrap_or_else(|| {
+            member_display_name(ctx, component.guild_id, user.id)
+                .unwrap_or_else(|| user.global_name.clone().unwrap_or_else(|| user.name.clone()))
+        });
     let channel_label = component
         .channel
         .as_ref()
         .and_then(|ch| ch.name.as_deref())
         .map(|name| format!("#{}", name))
         .unwrap_or_else(|| "Canale sconosciuto".to_string());
+    let (title, colour, outcome) = if allowed {
+        ("🖱️ Interazione eseguita", 0x5865F2, "Autorizzata")
+    } else {
+        ("🖱️ Interazione negata", 0xED4245, "Negata (allowlist)")
+    };
     let mut embed = serenity::CreateEmbed::new()
-        .title("🖱️ Interazione eseguita")
-        .colour(0x5865F2)
+        .title(title)
+        .colour(colour)
         .field("👤 Utente", user_name, false)
         .field("🧩 Azione", action, false)
+        .field("📋 Esito", outcome, false)
         .field("💬 Canale", channel_label, false)
         .timestamp(serenity::Timestamp::now());
     if !details.is_empty() {
@@ -4255,12 +4601,7 @@ async fn manage_bot_access(
 }
 
 /// Allow a user or role to use the bot on this server.
-#[poise::command(
-    slash_command,
-    user_cooldown = 2,
-    default_member_permissions = "ADMINISTRATOR",
-    required_permissions = "ADMINISTRATOR"
-)]
+#[poise::command(slash_command, user_cooldown = 2)]
 async fn allow(
     ctx: Context<'_>,
     #[description = "Utente o ruolo da autorizzare"] target: AccessTarget,
@@ -4269,12 +4610,7 @@ async fn allow(
 }
 
 /// Revoke a user's or role's access to the bot on this server.
-#[poise::command(
-    slash_command,
-    user_cooldown = 2,
-    default_member_permissions = "ADMINISTRATOR",
-    required_permissions = "ADMINISTRATOR"
-)]
+#[poise::command(slash_command, user_cooldown = 2)]
 async fn deny(
     ctx: Context<'_>,
     #[description = "Utente o ruolo a cui revocare l'accesso"] target: AccessTarget,
@@ -4283,13 +4619,7 @@ async fn deny(
 }
 
 /// List users and roles currently allowed to use the bot on this server.
-#[poise::command(
-    slash_command,
-    rename = "access-list",
-    user_cooldown = 2,
-    default_member_permissions = "ADMINISTRATOR",
-    required_permissions = "ADMINISTRATOR"
-)]
+#[poise::command(slash_command, rename = "access-list", user_cooldown = 2)]
 async fn access_list(ctx: Context<'_>) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
         ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
@@ -4650,6 +4980,65 @@ async fn validate_play_url_host(url: &reqwest::Url) -> bool {
     }
 }
 
+/// Filter resolved socket addresses to public IPs only. Used by the
+/// `/play` DNS resolver so private/loopback addresses are rejected at connect
+/// time (closing the DNS-rebinding window after `validate_play_url_host`).
+fn filter_public_addrs(
+    addrs: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> Vec<std::net::SocketAddr> {
+    addrs
+        .into_iter()
+        .filter(|addr| is_public_ip(addr.ip()))
+        .collect()
+}
+
+/// Resolver used by `/play` that only returns public addresses. Even if an
+/// attacker rebinds the hostname between validation and connection, reqwest
+/// resolves through this resolver and refuses non-public destinations.
+struct PublicOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_string();
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let public = filter_public_addrs(addrs);
+            if public.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "resolved to a non-public address",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: Box<dyn Iterator<Item = std::net::SocketAddr> + Send> =
+                Box::new(public.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Read a response body while enforcing a hard maximum size, even when the
+/// server omits or lies about Content-Length.
+async fn read_response_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len as usize > max_bytes)
+    {
+        return Err("too_large");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| "download_failed")? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("too_large");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 /// Download a direct audio URL with redirect, SSRF, size and magic-byte checks.
 /// Returns the bytes and the detected extension.
 async fn download_audio_url(
@@ -4659,6 +5048,7 @@ async fn download_audio_url(
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(PublicOnlyResolver))
         .build()
         .map_err(|_| "download_failed")?;
     let mut url = initial.clone();
@@ -4697,17 +5087,7 @@ async fn download_audio_url(
                 return Err("invalid_extension");
             }
         }
-        if resp.content_length().is_some_and(|len| len as usize > max_bytes) {
-            return Err("too_large");
-        }
-        let mut resp = resp;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|_| "download_failed")? {
-            if bytes.len() + chunk.len() > max_bytes {
-                return Err("too_large");
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_response_capped(resp, max_bytes).await?;
         if bytes.is_empty() || !looks_like_audio(&bytes) {
             return Err("invalid_audio");
         }
@@ -5009,13 +5389,7 @@ async fn serverinfo(ctx: Context<'_>) -> Result<(), Error> {
 }
 
 /// Clear the /ask conversation history for this server.
-#[poise::command(
-    slash_command,
-    rename = "reset-chat",
-    user_cooldown = 5,
-    default_member_permissions = "ADMINISTRATOR",
-    required_permissions = "ADMINISTRATOR"
-)]
+#[poise::command(slash_command, rename = "reset-chat", user_cooldown = 5)]
 async fn reset_chat(ctx: Context<'_>) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
         ctx.send(poise::CreateReply::default().content(&ctx.data().lang.guild_not_found).ephemeral(true)).await?;
@@ -5042,12 +5416,7 @@ async fn reset_chat(ctx: Context<'_>) -> Result<(), Error> {
 }
 
 /// View or update per-guild bot settings.
-#[poise::command(
-    slash_command,
-    user_cooldown = 3,
-    default_member_permissions = "ADMINISTRATOR",
-    required_permissions = "ADMINISTRATOR"
-)]
+#[poise::command(slash_command, user_cooldown = 3)]
 async fn settings(
     ctx: Context<'_>,
     #[description = "Nuovo volume 0-100 (opzionale)"] volume: Option<i64>,
@@ -5086,22 +5455,22 @@ async fn settings(
         ctx.cache()
             .guild(guild_id)
             .and_then(|g| g.channels.get(&lobby).map(|c| c.name.clone()))
-            .map(|name| format!("attivo (#{})", name))
-            .unwrap_or_else(|| "attivo".to_string())
+            .map(|name| format!("{} (#{})", ctx.data().lang.status_active, name))
+            .unwrap_or_else(|| ctx.data().lang.status_active.clone())
     } else {
-        "disattivo".to_string()
+        ctx.data().lang.status_inactive.clone()
     };
     let eavesdrop = match voice_eavesdrop::is_enabled().await {
-        Some(true) => "attivo",
-        Some(false) => "disattivo",
-        None => "non inizializzato",
+        Some(true) => ctx.data().lang.status_active.clone(),
+        Some(false) => ctx.data().lang.status_inactive.clone(),
+        None => ctx.data().lang.status_not_initialized.clone(),
     };
     let embed = serenity::CreateEmbed::new()
-        .title("⚙️ Impostazioni del server")
+        .title(&ctx.data().lang.settings_title)
         .color(0x5865F2)
-        .field("🔊 Volume", format!("{}%", current_volume), true)
-        .field("🔊 Canali vocali temporanei", temp_voice, true)
-        .field("👂 Ascolto casuale", eavesdrop, true);
+        .field(&ctx.data().lang.settings_volume, format!("{}%", current_volume), true)
+        .field(&ctx.data().lang.settings_temp_voice, temp_voice, true)
+        .field(&ctx.data().lang.settings_eavesdrop, eavesdrop, true);
     ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true)).await?;
     Ok(())
 }
@@ -5352,7 +5721,10 @@ async fn main() {
                             } else {
                                 log::error!("Error in command: {}", error_str);
                                 // Track real command errors so /stats can report the bot's health.
-                                ctx.data().error_tracker.record_incident();
+                                ctx.data().error_tracker.record_error(&BotError::CommandError {
+                                    context: "command".to_string(),
+                                    message: error_str.clone(),
+                                });
                             }
                             let msg = if error_str.is_empty() {
                                 ctx.data().lang.discord_api_error.clone()
@@ -5430,8 +5802,9 @@ async fn main() {
                         }
                     }
                     if let serenity::FullEvent::InteractionCreate { interaction: serenity::Interaction::Component(component) } = event {
-                            log_component_usage(data, &ctx, component);
-                            if !component_user_allowed(&ctx, data, component).await {
+                            let allowed = component_user_allowed(&ctx, data, component).await;
+                            log_component_usage(data, &ctx, component, allowed);
+                            if !allowed {
                                 let _ = component.create_response(
                                     ctx,
                                     serenity::CreateInteractionResponse::Message(
@@ -5748,6 +6121,7 @@ async fn main() {
                                     action, component.user.id, session_id
                                 );
 
+                                let now = std::time::Instant::now();
                                 match action {
                                     "close" => {
                                         let owns = {
@@ -5755,6 +6129,7 @@ async fn main() {
                                             sessions.get(&session_id).is_some_and(|s| {
                                                 s.guild_id == guild_id.get()
                                                     && s.user_id == component.user.id.get()
+                                                    && !soundboard::session_expired(s, now)
                                             })
                                         };
                                         if !owns {
@@ -5778,7 +6153,7 @@ async fn main() {
                                                 ctx,
                                                 serenity::CreateInteractionResponse::UpdateMessage(
                                                     serenity::CreateInteractionResponseMessage::new()
-                                                        .content("Soundboard chiuso.")
+                                                        .content(&data.lang.sb_closed)
                                                         .components(Vec::new()),
                                                 ),
                                             )
@@ -5787,28 +6162,38 @@ async fn main() {
                                     "prev" | "next" => {
                                         // Compute the new page and view while holding the lock,
                                         // then drop it before awaiting the network call.
-                                        let view = {
+                                        enum PageOutcome {
+                                            View(serenity::CreateEmbed, Vec<serenity::CreateActionRow>),
+                                            Expired,
+                                            Missing,
+                                        }
+                                        let outcome = {
                                             let mut sessions = data.soundboard_sessions.lock().unwrap();
-                                            if let Some(session) = sessions.get_mut(&session_id) {
-                                                if session.guild_id != guild_id.get()
-                                                    || session.user_id != component.user.id.get()
+                                            match sessions.get(&session_id) {
+                                                Some(session)
+                                                    if session.guild_id == guild_id.get()
+                                                        && session.user_id == component.user.id.get() =>
                                                 {
-                                                    None
-                                                } else {
-                                                let total_pages = session.items.len().div_ceil(soundboard::PAGE_SIZE).max(1);
-                                                if action == "prev" && session.page > 0 {
-                                                    session.page -= 1;
-                                                } else if action == "next" && session.page + 1 < total_pages {
-                                                    session.page += 1;
+                                                    if soundboard::session_expired(session, now) {
+                                                        sessions.remove(&session_id);
+                                                        PageOutcome::Expired
+                                                    } else {
+                                                        let session = sessions.get_mut(&session_id).unwrap();
+                                                        let total_pages = session.items.len().div_ceil(soundboard::PAGE_SIZE).max(1);
+                                                        if action == "prev" && session.page > 0 {
+                                                            session.page -= 1;
+                                                        } else if action == "next" && session.page + 1 < total_pages {
+                                                            session.page += 1;
+                                                        }
+                                                        let (embed, rows) = soundboard_view(session, &session_id, &data.lang);
+                                                        PageOutcome::View(embed, rows)
+                                                    }
                                                 }
-                                                Some(soundboard_view(session, &session_id))
-                                                }
-                                            } else {
-                                                None
+                                                _ => PageOutcome::Missing,
                                             }
                                         };
-                                        match view {
-                                            Some((embed, rows)) => {
+                                        match outcome {
+                                            PageOutcome::View(embed, rows) => {
                                                 // UpdateMessage (type 7) rewrites the message the
                                                 // button is attached to; edit_response cannot be
                                                 // used because this interaction was never
@@ -5824,7 +6209,7 @@ async fn main() {
                                                     )
                                                     .await;
                                             }
-                                            None => {
+                                            PageOutcome::Expired | PageOutcome::Missing => {
                                                 // Session expired/evicted — tell the user instead
                                                 // of failing silently.
                                                 let _ = component
@@ -5832,7 +6217,7 @@ async fn main() {
                                                         ctx,
                                                         serenity::CreateInteractionResponse::Message(
                                                             serenity::CreateInteractionResponseMessage::new()
-                                                                .content("Sessione soundboard scaduta, rifai /soundboard.")
+                                                                .content(&data.lang.sb_session_expired)
                                                                 .ephemeral(true),
                                                         ),
                                                     )
@@ -5843,8 +6228,15 @@ async fn main() {
                                     "play" => {
                                         let index: usize = parts.get(2).and_then(|p| p.parse().ok()).unwrap_or(0);
                                         let session = {
-                                            let sessions = data.soundboard_sessions.lock().unwrap();
-                                            sessions.get(&session_id).cloned()
+                                            let mut sessions = data.soundboard_sessions.lock().unwrap();
+                                            match sessions.get(&session_id) {
+                                                Some(s) if soundboard::session_expired(s, now) => {
+                                                    sessions.remove(&session_id);
+                                                    None
+                                                }
+                                                Some(s) => Some(s.clone()),
+                                                None => None,
+                                            }
                                         };
                                         let Some(session) = session else {
                                             // Session expired/evicted — tell the user instead of
@@ -5854,7 +6246,7 @@ async fn main() {
                                                     ctx,
                                                     serenity::CreateInteractionResponse::Message(
                                                         serenity::CreateInteractionResponseMessage::new()
-                                                            .content("Sessione soundboard scaduta, rifai /soundboard.")
+                                                            .content(&data.lang.sb_session_expired)
                                                             .ephemeral(true),
                                                     ),
                                                 )
@@ -5932,6 +6324,17 @@ async fn main() {
                                     return Ok(());
                                 };
                                 let target_id = serenity::UserId::new(target_id_u64);
+                                if !bot_has_guild_permissions(&ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
+                                    let _ = component.create_response(
+                                        ctx,
+                                        serenity::CreateInteractionResponse::Message(
+                                            serenity::CreateInteractionResponseMessage::new()
+                                                .content(&data.lang.member_missing_permissions)
+                                                .ephemeral(true),
+                                        ),
+                                    ).await;
+                                    return Ok(());
+                                }
                                 let destination = match &component.data.kind {
                                     serenity::ComponentInteractionDataKind::ChannelSelect { values } => values.first().copied(),
                                     _ => None,
@@ -5978,6 +6381,10 @@ async fn main() {
                 // instead of blocking ~200ms sampling CPU on every reply.
                 tokio::spawn(async move {
                     sample_system_stats_loop().await;
+                });
+                // Periodic cleanup of orphaned temp/cached audio files.
+                tokio::spawn(async move {
+                    cleanup_orphan_files_loop().await;
                 });
                 
                 // Initialize error tracker and language settings
@@ -6044,7 +6451,6 @@ async fn main() {
                 }
 
                 log::info!("Framework setup complete with enhanced error tracking");
-                Logger::info("INIT", "Error tracking system initialized successfully");
 
                 let command_log_channel_id = match env::var("COMMAND_LOG_CHANNEL_ID") {
                     Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
@@ -6270,5 +6676,55 @@ mod tests {
         assert!(is_clone_owner(admin, owner, Some(admin.get())));
         assert!(!is_clone_owner(regular, owner, Some(admin.get())));
         assert!(!is_clone_owner(regular, owner, None));
+    }
+
+    #[test]
+    fn track_meta_evicts_only_oldest_entries() {
+        let mut store = TrackMetaStore::default();
+        for i in 0..(MAX_TRACK_METAS + 1) {
+            insert_track_meta(
+                &mut store,
+                format!("track-{i}"),
+                TrackMeta {
+                    title: format!("T{i}"),
+                    artist: "A".to_string(),
+                },
+            );
+        }
+        assert_eq!(store.entries.len(), MAX_TRACK_METAS);
+        assert!(!store.entries.contains_key("track-0"));
+        assert!(store.entries.contains_key(&format!("track-{}", MAX_TRACK_METAS)));
+    }
+
+    #[test]
+    fn plain_google_cache_file_filter_is_strict() {
+        let hash = "a".repeat(32);
+        assert!(is_plain_google_cache_file(&format!("audios/Google_{hash}.mp3")));
+        assert!(!is_plain_google_cache_file(&format!("audios/Google_demon_{hash}.mp3")));
+        assert!(!is_plain_google_cache_file(&format!("audios/Google_chipmunk_{hash}.mp3")));
+        assert!(!is_plain_google_cache_file(&format!("audios/clone_Sal_{hash}.mp3")));
+        assert!(!is_plain_google_cache_file(&format!("audios/clone|Sal_{hash}.mp3")));
+        assert!(!is_plain_google_cache_file("audios/Google_short.mp3"));
+    }
+
+    #[test]
+    fn orphan_cleanup_age_threshold() {
+        let max_age = std::time::Duration::from_secs(24 * 3600);
+        assert!(!should_remove_by_age(std::time::Duration::from_secs(60), max_age));
+        assert!(should_remove_by_age(max_age, max_age));
+        assert!(should_remove_by_age(max_age + std::time::Duration::from_secs(1), max_age));
+    }
+
+    #[test]
+    fn public_only_filter_rejects_private_addresses() {
+        use std::net::SocketAddr;
+        let addrs = vec![
+            "127.0.0.1:80".parse::<SocketAddr>().unwrap(),
+            "10.0.0.2:443".parse::<SocketAddr>().unwrap(),
+            "8.8.8.8:443".parse::<SocketAddr>().unwrap(),
+        ];
+        let filtered = filter_public_addrs(addrs);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].ip().to_string(), "8.8.8.8");
     }
 }

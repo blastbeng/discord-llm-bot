@@ -22,25 +22,44 @@ pub async fn apply_effect_to_mp3(
     effect: &str,
     sample_rate: u32,
 ) -> Result<Vec<u8>, AudioEffectError> {
-    let (samples, decoded_sample_rate, channels) = decode_mp3(&input_bytes)?;
+    let blocking_err = |e: tokio::task::JoinError| {
+        AudioEffectError::EffectProcessing(format!("audio blocking task failed: {e}"))
+    };
+
+    // Decode/resample off the async runtime: these are CPU-bound on long
+    // clips and must not starve Discord gateway/heartbeat tasks.
+    let (samples, decoded_sample_rate, channels) = tokio::task::spawn_blocking(move || {
+        decode_mp3(&input_bytes)
+    })
+    .await
+    .map_err(blocking_err)??;
 
     // Resample if needed (Google TTS is typically 24kHz, music is 44.1/48kHz)
     let samples = if decoded_sample_rate != sample_rate {
-        resample_audio(samples, decoded_sample_rate, sample_rate, channels)
+        tokio::task::spawn_blocking(move || {
+            resample_audio(samples, decoded_sample_rate, sample_rate, channels)
+        })
+        .await
+        .map_err(blocking_err)?
     } else {
         samples
     };
 
-    // 2. Apply the requested effect. The "woman" effect prefers the external
-    // Praat conversion (research-grade independent pitch+formant control,
-    // measured MOS 4.73 vs 4.25 for the in-process DSP); on any failure it
-    // falls back to the in-process tape+tilt DSP below.
+    let run_dsp = |samples: Vec<f32>, effect: &str| {
+        // 2. Apply the requested effect. The "woman" effect prefers the
+        // external Praat conversion (research-grade independent pitch+formant
+        // control, measured MOS 4.73 vs 4.25 for the in-process DSP); on any
+        // failure it falls back to the in-process tape+tilt DSP below.
+        let effect_owned = effect.to_string();
+        tokio::task::spawn_blocking(move || apply_effect(samples, &effect_owned, sample_rate, channels))
+    };
+
     let processed_samples = if effect == "woman" {
         match apply_woman_praat(samples.clone(), sample_rate, channels).await {
             Ok(s) => s,
             Err(e) => {
                 log::warn!("woman effect: praat conversion failed ({}); using in-process DSP fallback", e);
-                apply_effect(samples, effect, sample_rate, channels)?
+                run_dsp(samples, effect).await.map_err(blocking_err)??
             }
         }
     } else if effect == "demon" {
@@ -48,7 +67,7 @@ pub async fn apply_effect_to_mp3(
             Ok(s) => s,
             Err(e) => {
                 log::warn!("demon effect: praat conversion failed ({}); using in-process DSP fallback", e);
-                apply_effect(samples, effect, sample_rate, channels)?
+                run_dsp(samples, effect).await.map_err(blocking_err)??
             }
         }
     } else if effect == "chipmunk" {
@@ -56,18 +75,20 @@ pub async fn apply_effect_to_mp3(
             Ok(s) => s,
             Err(e) => {
                 log::warn!("chipmunk effect: praat conversion failed ({}); using in-process DSP fallback", e);
-                apply_effect(samples, effect, sample_rate, channels)?
+                run_dsp(samples, effect).await.map_err(blocking_err)??
             }
         }
     } else {
-        apply_effect(samples, effect, sample_rate, channels)?
+        run_dsp(samples, effect).await.map_err(blocking_err)??
     };
 
-    // 3. Clamp/normalize samples to prevent clipping distortion.
-    let processed_samples = normalize_if_needed(processed_samples);
-
-    // 4. Encode back to MP3
-    encode_mp3(processed_samples, sample_rate, channels)
+    // 3. Clamp/normalize samples and encode back to MP3 off the runtime.
+    tokio::task::spawn_blocking(move || {
+        let processed_samples = normalize_if_needed(processed_samples);
+        encode_mp3(processed_samples, sample_rate, channels)
+    })
+    .await
+    .map_err(blocking_err)?
 }
 
 /// Peak-based normalization. Down-scales whenever the peak exceeds 0.9
@@ -638,32 +659,43 @@ async fn write_wav_file(
     sample_rate: u32,
     channels: u16,
 ) -> Result<(), String> {
-    let spec = hound::WavSpec {
-        bits_per_sample: 16,
-        sample_rate,
-        channels,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut writer = hound::WavWriter::create(path, spec).map_err(|e| format!("wav create: {e}"))?;
-    for &s in samples {
-        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-        writer.write_sample(v).map_err(|e| format!("wav write: {e}"))?;
-    }
-    writer.finalize().map_err(|e| format!("wav finalize: {e}"))
+    let path = path.to_string();
+    let samples = samples.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let spec = hound::WavSpec {
+            bits_per_sample: 16,
+            sample_rate,
+            channels,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer =
+            hound::WavWriter::create(&path, spec).map_err(|e| format!("wav create: {e}"))?;
+        for s in samples {
+            let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+            writer.write_sample(v).map_err(|e| format!("wav write: {e}"))?;
+        }
+        writer.finalize().map_err(|e| format!("wav finalize: {e}"))
+    })
+    .await
+    .map_err(|e| format!("wav task: {e}"))?
 }
 
 /// Read a 16-bit PCM WAV file back to interleaved f32 samples.
 async fn read_wav_file(path: &str) -> Result<(Vec<f32>, u32, u16), String> {
     let data = tokio::fs::read(path).await.map_err(|e| format!("wav read: {e}"))?;
-    let cursor = std::io::Cursor::new(data);
-    let mut reader = hound::WavReader::new(cursor).map_err(|e| format!("wav open: {e}"))?;
-    let spec = reader.spec();
-    let samples: Vec<f32> = reader
-        .samples::<i16>()
-        .filter_map(|s| s.ok())
-        .map(|s| s as f32 / 32768.0)
-        .collect();
-    Ok((samples, spec.sample_rate, spec.channels))
+    tokio::task::spawn_blocking(move || {
+        let cursor = std::io::Cursor::new(data);
+        let mut reader = hound::WavReader::new(cursor).map_err(|e| format!("wav open: {e}"))?;
+        let spec = reader.spec();
+        let samples: Vec<f32> = reader
+            .samples::<i16>()
+            .filter_map(|s| s.ok())
+            .map(|s| s as f32 / 32768.0)
+            .collect();
+        Ok((samples, spec.sample_rate, spec.channels))
+    })
+    .await
+    .map_err(|e| format!("wav task: {e}"))?
 }
 
 fn change_speed(samples: Vec<f32>, speed: f32, channels: u16) -> Vec<f32> {

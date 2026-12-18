@@ -7,7 +7,6 @@
 //! using the memes/sounds hosted on MyInstants instead of TTS.
 
 use regex::Regex;
-use std::time::Duration;
 
 /// A single sound result from MyInstants.
 #[derive(Clone, Debug)]
@@ -53,10 +52,7 @@ pub async fn search(query: &str) -> Result<Vec<SoundItem>, String> {
     let encoded = urlencoding::encode(query);
     let url = format!("{}/en/search/?name={}", BASE_URL, encoded);
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
+    let client = crate::http::client_with_timeout(15);
 
     let html = client
         .get(&url)
@@ -103,15 +99,98 @@ pub async fn search(query: &str) -> Result<Vec<SoundItem>, String> {
     Ok(items)
 }
 
-/// Decode the most common HTML entities found in MyInstants titles.
+/// Whether a soundboard session is past its TTL.
+pub fn session_expired(session: &SoundboardSession, now: std::time::Instant) -> bool {
+    now.duration_since(session.created_at) >= SESSION_TTL
+}
+
+/// Clamp the requested page and return `(page, start, end, total_pages)` for
+/// rendering a soundboard view.
+pub fn page_bounds(total: usize, page: usize) -> (usize, usize, usize, usize) {
+    let total_pages = total.div_ceil(PAGE_SIZE).max(1);
+    let page = page.min(total_pages - 1);
+    let start = page * PAGE_SIZE;
+    let end = (start + PAGE_SIZE).min(total);
+    (page, start, end, total_pages)
+}
+
+/// Decode the most common HTML entities (named and numeric) found in
+/// MyInstants titles.
 fn decode_entities(input: &str) -> String {
-    input
-        .replace("&#x27;", "'")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find('&') {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        if let Some(end) = after.find(';') {
+            let entity = &after[1..end];
+            let decoded = match entity {
+                "amp" => Some("&".to_string()),
+                "quot" => Some("\"".to_string()),
+                "apos" | "#39" => Some("'".to_string()),
+                "lt" => Some("<".to_string()),
+                "gt" => Some(">".to_string()),
+                "nbsp" => Some(" ".to_string()),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map(|c| c.to_string())
+                }
+                _ if entity.starts_with('#') => entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                _ => None,
+            };
+            if let Some(decoded) = decoded {
+                out.push_str(&decoded);
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_named_and_numeric_entities() {
+        assert_eq!(
+            decode_entities("Rock &amp; Roll &#39;n&#x27; &#8212; &#x1F600;"),
+            "Rock & Roll 'n' — 😀"
+        );
+        assert_eq!(decode_entities("A &unknown; B"), "A &unknown; B");
+    }
+
+    #[test]
+    fn page_bounds_clamp_to_available_pages() {
+        assert_eq!(page_bounds(0, 5), (0, 0, 0, 1));
+        assert_eq!(page_bounds(12, 0), (0, 0, 5, 3));
+        assert_eq!(page_bounds(12, 2), (2, 10, 12, 3));
+        assert_eq!(page_bounds(12, 99), (2, 10, 12, 3));
+    }
+
+    #[test]
+    fn expired_sessions_are_detected() {
+        let started = std::time::Instant::now();
+        let session = SoundboardSession {
+            query: "q".to_string(),
+            items: Vec::new(),
+            page: 0,
+            effect: "none".to_string(),
+            guild_id: 1,
+            user_id: 2,
+            created_at: started,
+        };
+        assert!(!session_expired(&session, started + std::time::Duration::from_secs(60)));
+        assert!(session_expired(&session, started + SESSION_TTL));
+    }
 }

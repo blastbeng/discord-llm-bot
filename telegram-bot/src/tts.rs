@@ -1,55 +1,11 @@
 use id3::{Tag, TagLike, Version};
 use md5::compute as md5_compute;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use crate::audio_effects::compress_and_save_mp3_with_effect;
 
-/// A reqwest DNS resolver that resolves hostnames to IPv4 addresses only.
-///
-/// Docker's default bridge network has no IPv6 connectivity, but the system
-/// DNS inside the container can still return IPv6 addresses for hosts. When
-/// a container tries to connect over IPv6 on an IPv6-less bridge, the request
-/// fails or behaves unreliably. Forcing IPv4 sidesteps this entirely.
-#[derive(Clone)]
-struct Ipv4OnlyResolver;
-
-impl reqwest::dns::Resolve for Ipv4OnlyResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        Box::pin(async move {
-            let host = name.as_str().to_string();
-            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .collect();
-            // Prefer IPv4 addresses; fall back to everything if no IPv4 is
-            // found (so e.g. local IPv6-only services still resolve).
-            let ipv4: Vec<std::net::SocketAddr> =
-                addrs.iter().filter(|a| a.is_ipv4()).copied().collect();
-            let chosen: Vec<std::net::SocketAddr> = if ipv4.is_empty() { addrs } else { ipv4 };
-            // Coerce into the `Box<dyn Iterator<Item = SocketAddr> + Send>`
-            // trait object reqwest expects (a concrete Box<IntoIter> won't
-            // unify with it).
-            let iter: Box<dyn Iterator<Item = std::net::SocketAddr> + Send> = Box::new(chosen.into_iter());
-            Ok(iter)
-        })
-    }
-}
-
-/// Build a reqwest client that forces IPv4-only DNS resolution (see
-/// `Ipv4OnlyResolver`) to avoid broken IPv6 attempts on the Docker bridge.
-fn build_client(timeout_secs: u64) -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_secs))
-        .dns_resolver(Arc::new(Ipv4OnlyResolver))
-        .build()
-        .expect("Failed to build HTTP client")
-}
-
 /// Shared reqwest client for standard HTTP requests (Google TTS, downloads).
-/// Reusing a single client avoids creating a new TLS context and connection
-/// pool on every request, reducing latency and resource usage.
-static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-
 pub fn http_client() -> &'static reqwest::Client {
-    HTTP_CLIENT.get_or_init(|| build_client(30))
+    crate::http::shared_client()
 }
 
 /// All available voices (matches Python's get_available_voices).
@@ -97,7 +53,7 @@ static FISH_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 fn fish_client() -> &'static reqwest::Client {
     // Generous timeout: clone creation uploads a full sample, fast training
     // happens server-side, and synthesizing long sentences can be slow.
-    FISH_CLIENT.get_or_init(|| build_client(600))
+    FISH_CLIENT.get_or_init(|| crate::http::client_with_timeout(600))
 }
 
 fn fish_api_key() -> Option<String> {
@@ -288,7 +244,11 @@ async fn purge_voice_cache(name: &str) {
 pub async fn create_cloned_voice(name: &str, owner: &str, audio_base64: &str) -> Result<(), String> {
     let key = fish_api_key().ok_or("fish.audio not configured")?;
     let name = name.trim();
-    let audio = base64_decode(audio_base64).ok_or("could not decode audio sample")?;
+    use base64::Engine as _;
+    let cleaned: String = audio_base64.chars().filter(|c| !c.is_whitespace()).collect();
+    let audio = base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .map_err(|_| "could not decode audio sample".to_string())?;
 
     let pool = vc_db().await?;
     // Remember the previous fish model (if any) so the superseded cloud model
@@ -470,27 +430,6 @@ fn extract_api_error(body: &str) -> String {
     body.chars().take(160).collect()
 }
 
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    // Tiny standard-base64 decoder so we don't add a base64 dependency here.
-    // (decode leniently: ignore whitespace)
-    let table: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for c in s.bytes() {
-        if c == b'=' || c.is_ascii_whitespace() {
-            continue;
-        }
-        let v = table.iter().position(|&t| t == c)? as u32;
-        buf = (buf << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    Some(out)
-}
 
 /// Pick a random voice for the /random command: a random entry from the
 /// built-in Google voices plus every registered cloned voice. Returns
@@ -632,12 +571,6 @@ pub fn get_file_path_with_effect(voice: &str, text: &str, effect: &str) -> Strin
 
 
 
-#[allow(dead_code)] // kept for API symmetry with the Discord bot
-pub async fn compress_and_save_mp3(input_bytes: Vec<u8>, file_path: &str) -> std::io::Result<()> {
-    crate::audio_effects::compress_and_save_mp3_with_effect(input_bytes, file_path, "none")
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))
-}
 
 pub async fn get_tts_google(text: &str) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     log::debug!("get_tts_google: requesting TTS for text length {}", text.len());
