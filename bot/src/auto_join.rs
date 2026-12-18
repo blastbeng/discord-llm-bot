@@ -975,7 +975,7 @@ async fn handle_temp_voice_update_inner(
 #[cfg(test)]
 mod channel_action_tests {
     use super::{plan_channel_action, BotChannelAction};
-    use serenity::ChannelId;
+    use serenity::all::ChannelId;
 
     #[test]
     fn stays_when_already_in_target() {
