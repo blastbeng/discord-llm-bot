@@ -357,6 +357,7 @@ pub async fn ask(
     bot_nickname: &str,
     history: &[ConversationMessage],
     allow_web_search: bool,
+    lang: &str,
 ) -> Result<String, String> {
     // Web search: give the LLM fresh web context for the question (MCP
     // gateway first, then SearXNG direct, then DuckDuckGo). Failures are
@@ -389,8 +390,7 @@ pub async fn ask(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let lang = std::env::var("LANG").unwrap_or_else(|_| "ita".to_string());
-    let (lang_instruction, personality) = match &*lang {
+    let (lang_instruction, personality) = match lang {
         "eng" => (
             "Respond in English. ALWAYS answer in English, no matter which language the question or any attached web results are in.",
             "You are a humorous Discord voice bot. Keep your answer to a single short sentence (max 200 characters). Be funny and casual.",
@@ -410,7 +410,7 @@ pub async fn ask(
         Answer the user's question concisely. Do not use markdown, emojis, or multi-line responses. \
         Just give the spoken answer text.\n\
         {json_format}",
-        json_format = json_format_for(&lang),
+        json_format = json_format_for(lang),
     );
 
     // Build the messages array: system prompt, conversation history, then
@@ -428,7 +428,7 @@ pub async fn ask(
     // Add the current question, enriched with the web-search context. The
     // web snippets are usually English — end with a firm language reminder
     // so the answer stays in the configured language.
-    let lang_reminder = match &*lang {
+    let lang_reminder = match lang {
         "eng" => "\n\nIMPORTANT: answer in English.",
         _ => "\n\nIMPORTANTE: rispondi in italiano.",
     };
@@ -454,7 +454,7 @@ pub async fn ask(
 /// Generate a short, humorous and slightly insulting goodbye phrase for a
 /// user who just left the voice channel. Mirrors `welcome` but with a
 /// different system prompt to bias the LLM towards cheeky insults.
-pub async fn goodbye(user: &str, db_sentences: &[String]) -> Result<String, String> {
+pub async fn goodbye(user: &str, db_sentences: &[String], lang: &str) -> Result<String, String> {
     // Sample up to 30 sentences for style context.
     let sentences_sample: Vec<&str> = db_sentences.iter().take(30).map(|s| s.as_str()).collect();
     let sentences_text = sentences_sample
@@ -463,8 +463,7 @@ pub async fn goodbye(user: &str, db_sentences: &[String]) -> Result<String, Stri
         .collect::<Vec<_>>()
         .join("\n");
 
-    let lang = std::env::var("LANG").unwrap_or_else(|_| "ita".to_string());
-    let system_prompt = match &*lang {
+    let system_prompt = match lang {
         "eng" => format!(
             "You are a Discord voice bot with a dry, insulting, and chaotic sense of humor.\n\
              A user named \"{user}\" just left the voice channel like a coward.\n\
@@ -500,9 +499,8 @@ pub async fn goodbye(user: &str, db_sentences: &[String]) -> Result<String, Stri
 /// Translate text to the target language using the LLM.
 /// Uses the same chain as `ask`. The system prompt
 /// instructs the LLM to translate without adding commentary.
-pub async fn translate(text: &str, target_lang: &str) -> Result<String, String> {
-    let lang = std::env::var("LANG").unwrap_or_else(|_| "ita".to_string());
-    let bot_lang = match &*lang {
+pub async fn translate(text: &str, target_lang: &str, lang: &str) -> Result<String, String> {
+    let bot_lang = match lang {
         "eng" => "English",
         _ => "Italian",
     };
@@ -538,6 +536,42 @@ pub async fn translate(text: &str, target_lang: &str) -> Result<String, String> 
     Ok(truncated)
 }
 
+/// Dictionary-style definition fallback used by `/define` when the public
+/// dictionary API has no entry. Output is plain text limited to 600 chars.
+pub async fn define(term: &str, lang: &str) -> Result<String, String> {
+    let response_language = match lang {
+        "eng" => "English",
+        _ => "Italian",
+    };
+    let system_prompt = format!(
+        "You are a concise dictionary. Define the given term in {response_language}. \
+         Output ONLY the definition (1-3 short sentences, no markdown, no extra commentary). \
+         If the term is unknown, say so briefly."
+    );
+    let messages = vec![
+        serde_json::json!({"role": "system", "content": system_prompt}),
+        serde_json::json!({"role": "user", "content": term}),
+    ];
+    let raw = gateway(messages, 0.2, false, "define").await?;
+    let cleaned = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        return Err("llm::define: empty answer from the gateway".to_string());
+    }
+    log::info!("llm::define: success (length: {})", cleaned.len());
+    let truncated: String = if cleaned.chars().count() > 600 {
+        let s: String = cleaned.chars().take(600).collect();
+        format!("{s}...")
+    } else {
+        cleaned
+    };
+    Ok(truncated)
+}
+
 /// Generate a short, idiotic "here I am" announcement for when the bot itself
 /// joins a voice channel (via the auto-join scanner or the /join command).
 ///
@@ -548,7 +582,7 @@ pub async fn translate(text: &str, target_lang: &str) -> Result<String, String> 
 /// Uses the same chain and validation logic as `welcome`, but the
 /// username check is skipped (empty expected user) since the phrase is about
 /// the bot itself.
-pub async fn here_i_am(db_sentences: &[String]) -> Result<String, String> {
+pub async fn here_i_am(db_sentences: &[String], lang: &str) -> Result<String, String> {
     // Sample up to 30 sentences for style context.
     let sentences_sample: Vec<&str> = db_sentences.iter().take(30).map(|s| s.as_str()).collect();
     let sentences_text = sentences_sample
@@ -557,8 +591,7 @@ pub async fn here_i_am(db_sentences: &[String]) -> Result<String, String> {
         .collect::<Vec<_>>()
         .join("\n");
 
-    let lang = std::env::var("LANG").unwrap_or_else(|_| "ita".to_string());
-    let system_prompt = match &*lang {
+    let system_prompt = match lang {
         "eng" => format!(
             "You are a Discord voice bot with a chaotic, insulting, and idiotic sense of humor.\n\
              You have just entered a voice channel where real people are already talking.\n\
@@ -719,7 +752,7 @@ fn validate_phrase(raw: &str, expected_user: &str, min_len: usize) -> Option<Str
 ///
 /// Uses the same chain as `ask`. The returned phrase is a
 /// single short line (max ~200 chars) suitable for TTS.
-pub async fn welcome(user: &str, db_sentences: &[String]) -> Result<String, String> {
+pub async fn welcome(user: &str, db_sentences: &[String], lang: &str) -> Result<String, String> {
     // Sample up to 30 sentences for style context.
     let sentences_sample: Vec<&str> = db_sentences.iter().take(30).map(|s| s.as_str()).collect();
     let sentences_text = sentences_sample
@@ -728,8 +761,7 @@ pub async fn welcome(user: &str, db_sentences: &[String]) -> Result<String, Stri
         .collect::<Vec<_>>()
         .join("\n");
 
-    let lang = std::env::var("LANG").unwrap_or_else(|_| "ita".to_string());
-    let system_prompt = match &*lang {
+    let system_prompt = match lang {
         "eng" => format!(
             "You are a Discord voice bot with a chaotic, insulting, and idiotic sense of humor.\n\
              A user named \"{user}\" just joined the voice channel.\n\

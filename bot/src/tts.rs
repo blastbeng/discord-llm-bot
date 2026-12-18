@@ -790,7 +790,7 @@ pub struct TtsResult {
     /// Set when a cloned-voice request ended up synthesized with another
     /// engine (e.g. the clone was unavailable and we fell back to
     /// Google). Commands surface this to the user instead of staying silent.
-    pub fallback_used: Option<String>,
+    pub fallback_used: Option<(String, String)>,
 }
 
 pub async fn get_or_generate_tts_with_effect(
@@ -936,10 +936,7 @@ async fn get_or_generate_tts_inner(
                             "clone '{clone_name}' failed ({e}) and Google TTS also failed ({ge})"
                         )
                     })?,
-                    Some(format!(
-                        "⚠️ Voce clonata '{}' non disponibile ({}), sto usando Google",
-                        clone_name, e
-                    )),
+                    Some((clone_name.clone(), e.to_string())),
                 )
             }
         };
