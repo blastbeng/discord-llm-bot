@@ -75,7 +75,7 @@ jobs:
       - name: Build and push digest (${{ matrix.platform }})
         if: github.ref == 'refs/heads/main'
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
           platforms: ${{ matrix.platform }}
@@ -91,7 +91,7 @@ jobs:
 
       - name: Build (${{ matrix.platform }}, no publish)
         if: github.ref != 'refs/heads/main'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
           platforms: ${{ matrix.platform }}
