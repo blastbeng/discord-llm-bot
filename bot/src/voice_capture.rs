@@ -15,6 +15,12 @@ use songbird::events::{Event, EventContext, EventHandler as SongbirdEventHandler
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+/// Serializes voice-receive sessions: Songbird only supports one set of
+/// global capture handlers per Call, and removing them wipes other features'
+/// handlers (diagnostics, other capture). Only one capture may run at a time.
+pub static CAPTURE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 /// Discord user id used for SSRC mapping. songbird's `Speaking` payload
 /// carries a `serenity_voice_model` UserId (newtype over u64), which is what
 /// the map stores.
@@ -179,10 +185,13 @@ impl SongbirdEventHandler for ListenerHandler {
 /// Encode accumulated mono samples to MP3 bytes. Source ticks are 48kHz;
 /// decimate to 24kHz (PocketTTS's native rate) by averaging pairs.
 pub fn encode_samples_to_mp3(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, String> {
-    // Simple 2:1 decimation when downsampling 48k -> 24k.
+    // Simple 2:1 decimation when downsampling 48k -> 24k. Keep the
+    // downsampled buffer owned locally: leaking it (as an earlier version
+    // did with Box::leak) leaks ~1MB per recording.
+    let downsampled: Vec<f32>;
     let (rate, data): (u32, &[f32]) = if sample_rate == 48000 {
-        let out: Vec<f32> = samples.chunks_exact(2).map(|p| (p[0] + p[1]) * 0.5).collect();
-        (24000, Box::leak(out.into_boxed_slice()))
+        downsampled = samples.chunks_exact(2).map(|p| (p[0] + p[1]) * 0.5).collect();
+        (24000, &downsampled)
     } else {
         (sample_rate, samples)
     };
@@ -234,9 +243,13 @@ fn encode_mono(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, String> {
 /// nothing this round".
 pub async fn record_user_speech(
     handler_lock: &std::sync::Arc<tokio::sync::Mutex<songbird::Call>>,
+    guild_id: u64,
     target_secs: f32,
     max_secs: u64,
 ) -> std::collections::HashMap<DiscordUserId, Vec<f32>> {
+    // Wait for any other capture (e.g. /clone) to finish before touching the
+    // shared global songbird event handlers and decode mode.
+    let _capture_guard = CAPTURE_LOCK.lock().await;
     // Enable PCM decoding for the session and register the handlers.
     {
         let mut handler = handler_lock.lock().await;
@@ -279,11 +292,13 @@ pub async fn record_user_speech(
             }
         }
 
-        // Stop capturing and restore the cheaper decode mode.
+        // Stop capturing and restore the cheaper decode mode. Songbird 0.6
+        // can only remove ALL global handlers at once, so immediately
+        // reinstall the voice diagnostics owned by playback.
         let mut handler = handler_lock.lock().await;
         handler.remove_all_global_events();
-        // This also removed the voice diagnostics installed by play_with_volume.
-        crate::voice_health::reset_all_diagnostics();
+        crate::voice_health::reset_diagnostics(guild_id);
+        crate::voice_health::install_diagnostics(&mut handler, guild_id);
         let mut cfg = handler.config().clone();
         cfg.decode_mode = songbird::driver::DecodeMode::Decrypt;
         handler.set_config(cfg);

@@ -1,0 +1,54 @@
+name: ci
+
+# Fast Rust checks for both bots, independent of the Docker image build.
+# Runs unit tests and clippy on pull requests, main pushes and manual runs.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: ${{ matrix.crate }} / test + clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: discord-llm-bot
+            dir: bot
+          - crate: telegram-bot
+            dir: telegram-bot
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev cmake make git binutils
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.dir }} -> target
+
+      - name: Run unit tests
+        working-directory: ${{ matrix.dir }}
+        run: cargo test --locked
+
+      - name: Run clippy
+        working-directory: ${{ matrix.dir }}
+        run: cargo clippy --all-targets --locked

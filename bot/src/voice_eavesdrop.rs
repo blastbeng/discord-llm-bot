@@ -83,7 +83,7 @@ fn validate_response(text: &str) -> bool {
 /// Takes the pieces it needs directly (db pool + volume) instead of the whole
 /// poise `Data`, because it is spawned from the framework setup closure before
 /// poise's user data exists — same pattern as the auto-join scanner loop.
-pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: Arc<std::sync::Mutex<f32>>) {
+pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: crate::GuildVolumes) {
     // The runtime flag starts as the configured default (VOICE_EAVESDROP_ENABLED)
     // and can be flipped at runtime by the /enable and /disable commands.
     let initial = lang::config_enabled();
@@ -229,6 +229,7 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: Arc
                 if let Some(handler_lock) = manager.get(guild_id) {
                     let sinks = crate::voice_capture::record_user_speech(
                         &handler_lock,
+                        guild_id.get(),
                         crate::voice_capture::EAVESDROP_SPEECH_SECS,
                         crate::voice_capture::EAVESDROP_MAX_SECS,
                     )
@@ -347,7 +348,7 @@ pub async fn start_eavesdrop_loop(ctx: Context, db_pool: SqlitePool, volume: Arc
 
 async fn play_eavesdrop_audio(
     ctx: &Context,
-    volume: &Arc<std::sync::Mutex<f32>>,
+    volume: &crate::GuildVolumes,
     guild_id: GuildId,
     file_path: String,
 ) -> Result<(), BotError> {
@@ -371,11 +372,14 @@ async fn play_eavesdrop_audio(
     };
 
     let mut handler = handler_lock.lock().await;
+    let path_for_cleanup = file_path.clone();
     let source = songbird::input::File::new(file_path);
     // Centralized playback: self-demutes the bot if server-muted (and
     // self-untimeouts if server-timed-out), then applies
-    // the user-set volume.
-    crate::play_with_volume(ctx, &mut handler, source.into(), volume, guild_id).await;
+    // the guild's volume.
+    let track = crate::play_with_volume(ctx, &mut handler, source.into(), volume, guild_id).await;
+    crate::attach_temp_cleanup(&track, &path_for_cleanup);
+    crate::register_track_meta(&track, "Ascolto casuale", "Google");
 
     Ok(())
 }

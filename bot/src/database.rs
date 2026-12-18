@@ -35,6 +35,18 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // Per-guild settings (currently playback volume). Persisted so a restart
+    // keeps the volume chosen with /volume or /settings.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS guild_settings (
+            guild_id TEXT PRIMARY KEY,
+            volume REAL NOT NULL DEFAULT 1.0,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )"
+    )
+    .execute(pool)
+    .await?;
+
     // Migrate legacy Python bot tables that only had id + sentence columns.
     // SQLite doesn't support ADD COLUMN IF NOT EXISTS, so we check
     // PRAGMA table_info and add columns conditionally.
@@ -226,29 +238,47 @@ pub async fn insert_sentence(pool: &SqlitePool, sentence: &str) -> Result<(), sq
     Ok(())
 }
 
-pub async fn select_all_sentence(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
-    log::debug!("select_all_sentence: fetching all sentences");
-    
-    // Return all sentences in a randomized order. Callers pick a random entry
-    // (e.g. via `slice::choose`), so the order here only needs to avoid any
-    // bias — a plain random sort is what the old comment's "weighted random"
-    // actually produced in practice. SQLite's RANDOM() returns a large signed
-    // integer, not a float in [0,1), so weighting it against usage_count was
-    // never meaningful; a uniform random order is simpler and honest.
-    let rows = sqlx::query_scalar::<_, String>(
-        "SELECT sentence FROM sentences ORDER BY RANDOM()"
+/// Pick one random sentence directly in SQL (bounded query — never loads the
+/// whole table into memory).
+pub async fn select_random_sentence(pool: &SqlitePool) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT sentence FROM sentences ORDER BY RANDOM() LIMIT 1"
     )
-    .fetch_all(pool)
-    .await?;
+    .fetch_optional(pool)
+    .await
+}
 
-    log::debug!("select_all_sentence: retrieved {} sentences", rows.len());
-    Ok(rows)
+/// Pick one random sentence containing `text` (case-insensitive, escaped LIKE).
+pub async fn select_random_like_sentence(
+    pool: &SqlitePool,
+    text: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let escaped = escape_like(text);
+    let pattern = format!("%{}%", escaped);
+    sqlx::query_scalar::<_, String>(
+        "SELECT sentence FROM sentences
+         WHERE sentence LIKE ? ESCAPE '\\' COLLATE NOCASE
+         ORDER BY RANDOM() LIMIT 1"
+    )
+    .bind(&pattern)
+    .fetch_optional(pool)
+    .await
+}
+
+fn escape_like(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '\\' || c == '%' || c == '_' {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 /// Fetch sentences ordered by least-used first, for the background generator.
-/// Unlike select_all_sentence which randomizes the full set for user-facing
-/// commands, this deterministic ordering ensures the generator processes the
-/// least-cached sentences first and eventually covers all entries.
+/// This deterministic ordering ensures the generator processes the least-cached
+/// sentences first and eventually covers all entries.
 pub async fn select_sentences_for_generation(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
     log::debug!("select_sentences_for_generation: fetching sentences ordered by usage_count ASC");
     let rows = sqlx::query_scalar::<_, String>(
@@ -259,54 +289,6 @@ pub async fn select_sentences_for_generation(pool: &SqlitePool) -> Result<Vec<St
     .await?;
 
     log::debug!("select_sentences_for_generation: retrieved {} sentences", rows.len());
-    Ok(rows)
-}
-
-pub async fn select_like_sentence(pool: &SqlitePool, text: &str) -> Result<Vec<String>, sqlx::Error> {
-    log::debug!("select_like_sentence: searching for pattern '%{}%'", text);
-    
-    // Search sentences with case-insensitive LIKE query and ordering by relevance.
-    // The CASE differentiates exact matches (rank 0) from partial matches (rank 1),
-    // so sentences equal to the search text appear first, followed by those that
-    // merely contain it as a substring.
-    // usage_count ASC (least-used first) prefers sentences that haven't been
-    // spoken as often, improving variety. (This is a real ordering, unlike
-    // select_all_sentence which just randomizes the full set.)
-    //
-    // Escape LIKE wildcards in the user's search text. SQLite treats '%' as "any
-    // sequence" and '_' as "any single character" in LIKE patterns, so without
-    // escaping a search for "100% real" or "a_b" would match unrelated sentences.
-    // We treat the user's input literally by escaping the wildcards and the escape
-    // character itself, then use the ESCAPE clause so they match only themselves.
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c == '\\' || c == '%' || c == '_' {
-            escaped.push('\\');
-        }
-        escaped.push(c);
-    }
-    let pattern = format!("%{}%", escaped);
-    let rows = sqlx::query_scalar::<_, String>(
-        "SELECT sentence FROM sentences 
-         WHERE sentence LIKE ? ESCAPE '\\' COLLATE NOCASE
-         ORDER BY 
-            CASE 
-                WHEN sentence = ? COLLATE NOCASE THEN 0 
-                ELSE 1 
-            END,
-            usage_count ASC, created_at ASC"
-    )
-    .bind(&pattern)
-    .bind(text)
-    .fetch_all(pool)
-    .await?;
-
-    log::debug!("select_like_sentence: found {} matching sentences", rows.len());
-    
-    if rows.is_empty() {
-        log::warn!("select_like_sentence: no sentences found matching pattern '{}'", text);
-    }
-    
     Ok(rows)
 }
 
@@ -435,6 +417,57 @@ pub async fn deny_bot_target(
     Ok(result.rows_affected() > 0)
 }
 
+/// List all access grants for a guild as `(target_type, target_id)`.
+pub async fn list_bot_access(
+    pool: &SqlitePool,
+    guild_id: u64,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT target_type, target_id FROM discord_bot_access
+         WHERE guild_id = ? ORDER BY target_type, created_at"
+    )
+    .bind(guild_id.to_string())
+    .fetch_all(pool)
+    .await
+}
+
+/// Load persisted per-guild playback volumes (guild id -> 0.0..=1.0).
+pub async fn load_guild_volumes(
+    pool: &SqlitePool,
+) -> Result<std::collections::HashMap<u64, f32>, sqlx::Error> {
+    let rows: Vec<(String, f64)> =
+        sqlx::query_as("SELECT guild_id, volume FROM guild_settings")
+            .fetch_all(pool)
+            .await?;
+    let mut map = std::collections::HashMap::new();
+    for (guild_id, volume) in rows {
+        if let Ok(id) = guild_id.parse::<u64>() {
+            map.insert(id, volume.clamp(0.0, 1.0) as f32);
+        }
+    }
+    Ok(map)
+}
+
+/// Persist the playback volume for one guild.
+pub async fn set_guild_volume(
+    pool: &SqlitePool,
+    guild_id: u64,
+    volume: f32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO guild_settings (guild_id, volume, updated_at)
+         VALUES (?, ?, CURRENT_TIMESTAMP)
+         ON CONFLICT(guild_id) DO UPDATE SET
+            volume = excluded.volume,
+            updated_at = CURRENT_TIMESTAMP"
+    )
+    .bind(guild_id.to_string())
+    .bind(volume.clamp(0.0, 1.0) as f64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Check whether a user is allowed to use the bot in a guild, through either
 /// a direct user grant or one of their role grants.
 pub async fn is_bot_user_allowed(
@@ -487,4 +520,73 @@ pub async fn get_db_statistics(pool: &SqlitePool) -> Result<String, sqlx::Error>
         "Total: {} | Min Usage: {} | Max Usage: {} | Avg Usage: {:.2}",
         total_count, min_usage, max_usage, avg_usage
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn test_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        init_db(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn allowlist_user_and_role_grants() {
+        let pool = test_pool().await;
+        assert!(!is_bot_user_allowed(&pool, 1, 42, &[]).await.unwrap());
+        assert!(allow_bot_target(&pool, 1, 42, "user", 7).await.unwrap());
+        assert!(!allow_bot_target(&pool, 1, 42, "user", 7).await.unwrap());
+        assert!(is_bot_user_allowed(&pool, 1, 42, &[]).await.unwrap());
+
+        assert!(allow_bot_target(&pool, 1, 100, "role", 7).await.unwrap());
+        assert!(is_bot_user_allowed(&pool, 1, 99, &[100]).await.unwrap());
+        assert!(!is_bot_user_allowed(&pool, 1, 99, &[101]).await.unwrap());
+        // Grants are per-guild.
+        assert!(!is_bot_user_allowed(&pool, 2, 42, &[]).await.unwrap());
+
+        let grants = list_bot_access(&pool, 1).await.unwrap();
+        assert_eq!(grants.len(), 2);
+        assert!(grants.iter().any(|(kind, id)| kind == "user" && id == "42"));
+        assert!(grants.iter().any(|(kind, id)| kind == "role" && id == "100"));
+
+        assert!(deny_bot_target(&pool, 1, 42).await.unwrap());
+        assert!(!deny_bot_target(&pool, 1, 42).await.unwrap());
+        assert!(!is_bot_user_allowed(&pool, 1, 42, &[]).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn random_like_escapes_sql_wildcards() {
+        let pool = test_pool().await;
+        insert_sentence(&pool, "ciao mondo").await.unwrap();
+        insert_sentence(&pool, "100% reale").await.unwrap();
+        insert_sentence(&pool, "a_b").await.unwrap();
+        insert_sentence(&pool, "axb").await.unwrap();
+
+        assert_eq!(
+            select_random_like_sentence(&pool, "100%").await.unwrap().as_deref(),
+            Some("100% reale")
+        );
+        assert_eq!(
+            select_random_like_sentence(&pool, "a_b").await.unwrap().as_deref(),
+            Some("a_b")
+        );
+        assert!(select_random_like_sentence(&pool, "1000%").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn guild_volume_is_persisted_and_clamped() {
+        let pool = test_pool().await;
+        set_guild_volume(&pool, 10, 0.42).await.unwrap();
+        set_guild_volume(&pool, 11, 1.5).await.unwrap();
+        let loaded = load_guild_volumes(&pool).await.unwrap();
+        assert!((loaded.get(&10).copied().unwrap() - 0.42).abs() < 0.001);
+        assert!((loaded.get(&11).copied().unwrap() - 1.0).abs() < 0.001);
+    }
 }

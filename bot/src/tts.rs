@@ -326,16 +326,45 @@ async fn fish_delete_model(key: &str, model_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `fname` is a cache entry for exactly this voice name. The file
+/// layout is `{token}_{effect?}_{32-hex-hash}.mp3`, so checking the remainder
+/// avoids deleting voices whose names merely share a prefix (e.g. "Sal" vs
+/// "Sal_1").
+fn cache_file_matches_voice(fname: &str, name: &str) -> bool {
+    fn is_hash(s: &str) -> bool {
+        s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit())
+    }
+    let prefixes = [format!("clone|{name}_"), format!("clone_{name}_")];
+    for prefix in prefixes {
+        if let Some(rest) = fname.strip_prefix(&prefix) {
+            let stem = rest.strip_suffix(".mp3").unwrap_or(rest);
+            if is_hash(stem) {
+                return true;
+            }
+            for effect in ["chipmunk", "demon", "woman", "none"] {
+                if let Some(hash) = stem
+                    .strip_prefix(effect)
+                    .and_then(|s| s.strip_prefix('_'))
+                {
+                    if is_hash(hash) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Remove cached MP3s for a voice so overwritten/deleted voices don't keep
 /// playing stale audio. Files are keyed by text hash only, with the voice
 /// token prefix ("clone|<name>_" historically, "clone_<name>_" in paths).
 async fn purge_voice_cache(name: &str) {
-    let prefixes = [format!("clone|{name}_"), format!("clone_{name}_")];
     let mut removed = 0u32;
     if let Ok(mut entries) = tokio::fs::read_dir("audios").await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let fname = entry.file_name().to_string_lossy().to_string();
-            if prefixes.iter().any(|p| fname.starts_with(p.as_str())) {
+            if cache_file_matches_voice(&fname, name) {
                 if tokio::fs::remove_file(entry.path()).await.is_ok() {
                     removed += 1;
                 }
@@ -504,18 +533,18 @@ pub async fn get_tts_cloned(
     // Resolve the fish model: owner-scoped first, then any owner (lets
     // shared voices work for everyone unless a same-name voice exists —
     // same precedence the old sidecar used).
-    let row: Option<(Option<String>, Option<Vec<u8>>)> = sqlx::query_as(
-        "SELECT fish_model_id, sample FROM voice_clones WHERE name = ? AND owner = ?",
+    let row: Option<(Option<String>, Option<Vec<u8>>, String)> = sqlx::query_as(
+        "SELECT fish_model_id, sample, owner FROM voice_clones WHERE name = ? AND owner = ?",
     )
     .bind(voice)
     .bind(owner.trim())
     .fetch_optional(pool)
     .await
     .map_err(|e| e.to_string())?;
-    let (fish_id, sample) = match row {
+    let (fish_id, sample, row_owner) = match row {
         Some(r) => r,
         None => sqlx::query_as(
-            "SELECT fish_model_id, sample FROM voice_clones WHERE name = ? ORDER BY created_at LIMIT 1",
+            "SELECT fish_model_id, sample, owner FROM voice_clones WHERE name = ? ORDER BY created_at LIMIT 1",
         )
         .bind(voice)
         .fetch_optional(pool)
@@ -535,9 +564,10 @@ pub async fn get_tts_cloned(
                 .ok_or(format!("voice '{voice}' has no fish model and no stored sample"))?;
             log::info!("get_tts_cloned: re-registering legacy voice '{voice}' on fish.audio");
             let id = fish_create_model(&key, voice, sample).await?;
-            sqlx::query("UPDATE voice_clones SET fish_model_id = ? WHERE name = ?")
+            sqlx::query("UPDATE voice_clones SET fish_model_id = ? WHERE name = ? AND owner = ?")
                 .bind(&id)
                 .bind(voice)
+                .bind(&row_owner)
                 .execute(pool)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -818,7 +848,7 @@ async fn apply_effect_to_temp(
     compress_and_save_mp3_with_effect(bytes, &temp_path, effect).await?;
     let path_clone = temp_path.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
         let _ = tokio::fs::remove_file(&path_clone).await;
     });
     Ok(temp_path)
@@ -890,10 +920,10 @@ async fn get_or_generate_tts_inner(text: &str, voice: &str, effect: &str) -> Res
         let temp_dir = std::env::var("TMP_DIR").unwrap_or_else(|_| "/tmp/discord-llm-bot".to_string());
         let hash = format!("{:x}", md5_compute(text));
 
-        // Effects are applied locally on the cloned MP3, same as Google audio.
-        if save_mp3 && !apply_effect && fallback_used.is_none() {
-            // Cache the fish.audio MP3 in the shared audios dir — the API is
-            // metered, so never re-synthesize text we already have on disk.
+        // Cache the plain (no-effect) fish.audio MP3 even when an effect was
+        // requested — the API is metered, so effects are layered locally from
+        // the plain cache instead of re-billing synthesis every time.
+        if save_mp3 && fallback_used.is_none() {
             let plain_path = get_file_path(&actual_voice, text);
             if !tokio::fs::try_exists(&plain_path).await.unwrap_or(false) {
                 tokio::fs::write(&plain_path, &bytes).await?;
@@ -901,7 +931,11 @@ async fn get_or_generate_tts_inner(text: &str, voice: &str, effect: &str) -> Res
                 // title/lyrics = text (so /random can recover the sentence).
                 write_id3_tags(&plain_path, &format!("clone:{actual_voice}"), text, text);
             }
-            return Ok(TtsResult { file_path: plain_path, actual_voice: voice.to_string(), fallback_used: None });
+            if apply_effect {
+                let temp_path = apply_effect_to_temp(&plain_path, text, effect, &actual_voice).await?;
+                return Ok(TtsResult { file_path: temp_path, actual_voice, fallback_used: None });
+            }
+            return Ok(TtsResult { file_path: plain_path, actual_voice, fallback_used: None });
         }
         tokio::fs::create_dir_all(&temp_dir).await?;
         let temp_path = if apply_effect {
@@ -916,7 +950,8 @@ async fn get_or_generate_tts_inner(text: &str, voice: &str, effect: &str) -> Res
         }
         let path_clone = temp_path.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+            // Safe fallback only: normal cleanup happens on track End.
+            tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
             let _ = tokio::fs::remove_file(&path_clone).await;
         });
         return Ok(TtsResult { file_path: temp_path, actual_voice, fallback_used });
@@ -947,7 +982,7 @@ async fn get_or_generate_tts_inner(text: &str, voice: &str, effect: &str) -> Res
                 write_id3_tags(&plain_path, &actual_voice, text, text);
                 let path_clone = temp_path.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
                     let _ = tokio::fs::remove_file(&path_clone).await;
                 });
                 return Ok(TtsResult { file_path: temp_path, actual_voice, fallback_used: None });
@@ -979,8 +1014,26 @@ async fn get_or_generate_tts_inner(text: &str, voice: &str, effect: &str) -> Res
     }
     let path_clone = temp_path.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
         let _ = tokio::fs::remove_file(&path_clone).await;
     });
     Ok(TtsResult { file_path: temp_path, actual_voice, fallback_used: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache_file_matches_voice;
+
+    #[test]
+    fn voice_cache_match_is_exact_and_collision_safe() {
+        let hash = "a".repeat(32);
+        assert!(cache_file_matches_voice(&format!("clone_Sal_{}.mp3", hash), "Sal"));
+        assert!(cache_file_matches_voice(&format!("clone|Sal_{}.mp3", hash), "Sal"));
+        assert!(cache_file_matches_voice(&format!("clone_Sal_woman_{}.mp3", hash), "Sal"));
+        // A different voice whose name starts with the same prefix must not match.
+        assert!(!cache_file_matches_voice(&format!("clone_Sal_1_{}.mp3", hash), "Sal"));
+        // Non-hash suffixes and unknown effect names are ignored.
+        assert!(!cache_file_matches_voice("clone_Sal_notahash.mp3", "Sal"));
+        assert!(!cache_file_matches_voice(&format!("clone_Sal_effect_{}.mp3", hash), "Sal"));
+    }
 }

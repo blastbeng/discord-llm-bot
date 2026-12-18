@@ -25,6 +25,8 @@ pub struct SoundboardSession {
     pub page: usize,
     pub effect: String,
     pub guild_id: u64,
+    /// Discord user who created this ephemeral soundboard session.
+    pub user_id: u64,
     /// When the session was created, used to expire stale sessions so they
     /// don't accumulate in memory if the user never interacts again.
     pub created_at: std::time::Instant,

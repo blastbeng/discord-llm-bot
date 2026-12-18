@@ -371,7 +371,7 @@ pub async fn ask(
 
     let system_prompt = format!(
         "{personality}\n\
-        You are known as \"{bot_nickname}\". Your name is \"Pezzente\" — ALWAYS remember and use this identity.\n\
+        You are known as \"{bot_nickname}\". Use this name when referring to yourself.\n\
         {lang_instruction}\n\
         Here are some example phrases that reflect your personality and style:\n\
         {sentences_text}\n\
@@ -747,32 +747,32 @@ pub async fn eavesdrop_response(
     } else {
         let snippet: String = transcript.trim().chars().take(300).collect();
         format!(
-            "\\nYou heard them say: \"{snippet}\" — mock what they said (or how badly/quietly they said it).\\n"
+            "\nYou heard them say: \"{snippet}\" — mock what they said (or how badly/quietly they said it).\n"
         )
     };
 
     let system_prompt = match &*lang {
         "eng" => format!(
-            "You are a Discord voice bot with a chaotic, insulting, and idiotic sense of humor.\\n\
-             You just 'overheard' a user named \"{user}\" speaking in a voice channel and you are about to roast them.{transcript_line}\\n\
+            "You are a Discord voice bot with a chaotic, insulting, and idiotic sense of humor.\n\
+             You just 'overheard' a user named \"{user}\" speaking in a voice channel and you are about to roast them.{transcript_line}\n\
              Generate a SINGLE short sentence (max 200 characters) that is funny, sarcastic, \
              idiota, and a bit insulting. Mock their personality, their voice, or whatever \
-             you think they're doing. Be creative and vulgar if appropriate.\\n\
-             You MUST include the user's name \"{user}\" in your response.\\n\
-             Respond in English. No markdown, no emojis, no multi-line. Just the spoken text.\\n\
-             Here are example phrases that reflect your personality and style:\\n{sentences_text}\\n\
+             you think they're doing. Be creative and vulgar if appropriate.\n\
+             You MUST include the user's name \"{user}\" in your response.\n\
+             Respond in English. No markdown, no emojis, no multi-line. Just the spoken text.\n\
+             Here are example phrases that reflect your personality and style:\n{sentences_text}\n\
              {json_format}",
             json_format = json_format_for("eng"),
         ),
         _ => format!(
-            "Sei un bot vocale Discord con un senso dell'umorismo caotico, offensivo, idiota e un po' stronzo.\\n\
-             Hai appena 'origliato' l'utente \"{user}\" in un canale vocale e stai per prenderlo in giro.{transcript_line}\\n\
+            "Sei un bot vocale Discord con un senso dell'umorismo caotico, offensivo, idiota e un po' stronzo.\n\
+             Hai appena 'origliato' l'utente \"{user}\" in un canale vocale e stai per prenderlo in giro.{transcript_line}\n\
              Crea UNA singola frase breve (massimo 200 caratteri) che sia divertente, sarcastica, \
              idiota, e un po' offensiva. Prendi in giro la loro personalità, la loro voce, o \
-             quello che pensi stiano facendo. Sii creativo e volgare se appropriato.\\n\
-             DEVI includere il nome dell'utente \"{user}\" nella tua risposta.\\n\
-             Rispondi in italiano. Niente markdown, niente emoji, niente testo extra. Solo il testo da dire.\\n\
-             Ecco alcune frasi di esempio che riflettono la tua personalità e il tuo stile:\\n{sentences_text}\\n\
+             quello che pensi stiano facendo. Sii creativo e volgare se appropriato.\n\
+             DEVI includere il nome dell'utente \"{user}\" nella tua risposta.\n\
+             Rispondi in italiano. Niente markdown, niente emoji, niente testo extra. Solo il testo da dire.\n\
+             Ecco alcune frasi di esempio che riflettono la tua personalità e il tuo stile:\n{sentences_text}\n\
              {json_format}",
             json_format = json_format_for("ita"),
         ),
@@ -798,6 +798,33 @@ pub async fn eavesdrop_response(
 /// pairs, or None when every path fails (the caller then just answers
 /// without web context).
 pub async fn web_search(question: &str) -> Option<String> {
+    // Opt-out switch: WEB_SEARCH_ENABLED=false disables web lookups entirely.
+    if std::env::var("WEB_SEARCH_ENABLED")
+        .map(|v| v.eq_ignore_ascii_case("false") || v.trim() == "0")
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    // Overall bound so /ask can never stall on a chain of slow search paths.
+    let timeout_ms: u64 = std::env::var("WEB_SEARCH_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8000);
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(timeout_ms),
+        web_search_inner(question),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            log::warn!("llm::web_search: timed out after {}ms", timeout_ms);
+            None
+        }
+    }
+}
+
+async fn web_search_inner(question: &str) -> Option<String> {
     if let Some(r) = mcp_web_search(question).await {
         log::info!("llm::web_search: mcp gateway ok ({} chars)", r.len());
         return Some(r);

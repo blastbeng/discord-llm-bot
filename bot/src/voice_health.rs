@@ -77,8 +77,8 @@ pub fn reset_diagnostics(guild_id: u64) {
     HEALTH.lock().unwrap().diagnostics.remove(&guild_id);
 }
 
-/// Same as [`reset_diagnostics`] for call sites that do not know the guild
-/// (e.g. the capture helper, which only holds the `Call`).
+/// Same as [`reset_diagnostics`] for call sites that do not know the guild.
+#[allow(dead_code)]
 pub fn reset_all_diagnostics() {
     HEALTH.lock().unwrap().diagnostics.clear();
 }

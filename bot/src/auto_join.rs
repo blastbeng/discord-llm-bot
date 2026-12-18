@@ -16,7 +16,7 @@
 //!
 //! Everything is gated behind `AUTO_JOIN_VOICE=true` so the feature is opt-in.
 
-use crate::{database, llm, tts, Data};
+use crate::{llm, tts, Data};
 use poise::serenity_prelude as serenity;
 use rand::seq::SliceRandom;
 use std::collections::HashMap;
@@ -63,6 +63,9 @@ pub fn config_here_i_am() -> bool {
 pub struct AutoJoinShared {
     pub here_i_am_enabled: bool,
     pub last_here_i_am: std::sync::Arc<std::sync::Mutex<HashMap<u64, Instant>>>,
+    /// Guilds where the background scanner must not rejoin until this instant
+    /// (set by a manual /leave so the bot does not immediately come back).
+    pub scanner_pause_until: std::sync::Arc<std::sync::Mutex<HashMap<u64, Instant>>>,
 }
 
 impl AutoJoinShared {
@@ -70,8 +73,72 @@ impl AutoJoinShared {
         Self {
             here_i_am_enabled,
             last_here_i_am: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            scanner_pause_until: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
+}
+
+/// Owned snapshot of the Data fields needed by voice-state work. This lets
+/// the gateway event handler spawn the work without blocking on HTTP/LLM/TTS.
+#[derive(Clone)]
+pub struct AutoJoinRuntime {
+    pub db_pool: sqlx::SqlitePool,
+    pub volume: crate::GuildVolumes,
+    pub last_welcome: std::sync::Arc<std::sync::Mutex<HashMap<u64, Instant>>>,
+    pub last_goodbye: std::sync::Arc<std::sync::Mutex<HashMap<u64, Instant>>>,
+    pub welcome_enabled: bool,
+    pub goodbye_enabled: bool,
+}
+
+impl AutoJoinRuntime {
+    pub fn from_data(data: &Data) -> Self {
+        Self {
+            db_pool: data.db_pool.clone(),
+            volume: data.volume.clone(),
+            last_welcome: data.last_welcome.clone(),
+            last_goodbye: data.last_goodbye.clone(),
+            welcome_enabled: data.auto_join_welcome,
+            goodbye_enabled: data.auto_join_goodbye,
+        }
+    }
+}
+
+/// Spawn voice-state handling in the background so the gateway event handler
+/// returns immediately (HTTP lookups, LLM and TTS must not block it).
+pub fn spawn_voice_state_update(
+    ctx: serenity::Context,
+    runtime: AutoJoinRuntime,
+    old: Option<serenity::VoiceState>,
+    new: serenity::VoiceState,
+) {
+    tokio::spawn(async move {
+        handle_voice_state_update_inner(&ctx, &runtime, old.as_ref(), &new).await;
+    });
+}
+
+/// Remember that an admin manually asked the bot to leave; the scanner will
+/// skip this guild for the configured cooldown.
+pub fn note_manual_leave(data: &Data, guild_id: serenity::GuildId) {
+    let secs = std::env::var("AUTO_JOIN_MANUAL_LEAVE_COOLDOWN_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
+    data.auto_join_shared
+        .scanner_pause_until
+        .lock()
+        .unwrap()
+        .insert(guild_id.get(), Instant::now() + Duration::from_secs(secs));
+}
+
+fn scanner_paused(shared: &AutoJoinShared, guild_id: u64) -> bool {
+    let mut paused = shared.scanner_pause_until.lock().unwrap();
+    if let Some(until) = paused.get(&guild_id).copied() {
+        if Instant::now() < until {
+            return true;
+        }
+        paused.remove(&guild_id);
+    }
+    false
 }
 
 /// How many seconds the bot may remain alone in a voice channel before
@@ -83,16 +150,29 @@ pub fn config_idle_disconnect_secs() -> u64 {
         .unwrap_or(120)
 }
 
-/// Called from the event handler on every voice state update.
-pub async fn handle_voice_state_update(
+/// Best-effort user display name: cache first, then one HTTP lookup.
+async fn resolve_user_name(ctx: &serenity::Context, user_id: serenity::UserId) -> String {
+    if let Some(user) = ctx.cache.user(user_id) {
+        return user.global_name.clone().unwrap_or_else(|| user.name.clone());
+    }
+    user_id
+        .to_user(ctx.http.clone())
+        .await
+        .map(|u| u.global_name.unwrap_or(u.name))
+        .unwrap_or_else(|_| "qualcuno".to_string())
+}
+
+async fn handle_voice_state_update_inner(
     ctx: &serenity::Context,
-    data: &Data,
+    data: &AutoJoinRuntime,
     old: Option<&serenity::VoiceState>,
     new: &serenity::VoiceState,
 ) {
-    // Ignore the bot's own voice state changes — this also avoids an infinite
-    // loop where the bot moving triggers another event for itself.
+    // Ignore the bot itself and any other bot accounts.
     if new.user_id == ctx.cache.current_user().id {
+        return;
+    }
+    if ctx.cache.user(new.user_id).is_some_and(|u| u.bot) {
         return;
     }
 
@@ -107,13 +187,7 @@ pub async fn handle_voice_state_update(
 
     // ── USER JOINED A CHANNEL ──────────────────────────────────────────────
     if let Some(channel_id) = joined_channel {
-        // Best-effort display name for the welcome phrase.
-        let user_name = new
-            .user_id
-            .to_user(ctx.http.clone())
-            .await
-            .map(|u| u.name)
-            .unwrap_or_else(|_| "qualcuno".to_string());
+        let user_name = resolve_user_name(ctx, new.user_id).await;
 
         let bot_channel = current_bot_channel(ctx, guild_id).await;
 
@@ -149,14 +223,8 @@ pub async fn handle_voice_state_update(
     if let Some(left_channel) = left_channel {
         // Only insult if the user left the bot's current channel and goodbye is enabled.
         let bot_channel = current_bot_channel(ctx, guild_id).await;
-        if bot_channel == Some(left_channel) && data.auto_join_goodbye {
-            // Fetch the user's name before they fully disconnect from the cache.
-            let user_name = new
-                .user_id
-                .to_user(ctx.http.clone())
-                .await
-                .map(|u| u.name)
-                .unwrap_or_else(|_| "qualcuno".to_string());
+        if bot_channel == Some(left_channel) && data.goodbye_enabled {
+            let user_name = resolve_user_name(ctx, new.user_id).await;
 
             log::info!("auto_join: user {} left bot's channel {}, insulting", user_name, left_channel);
             speak_goodbye(ctx, data, guild_id, left_channel, &user_name).await;
@@ -225,7 +293,7 @@ pub async fn idle_disconnect_loop(ctx: serenity::Context) {
 /// and joins it if the bot is disconnected and there are people talking.
 /// This catches the case where the bot was offline or restarted while
 /// people were already in a voice channel.
-pub async fn channel_scanner_loop(ctx: serenity::Context, shared: AutoJoinShared, db_pool: sqlx::SqlitePool, volume: std::sync::Arc<std::sync::Mutex<f32>>) {
+pub async fn channel_scanner_loop(ctx: serenity::Context, shared: AutoJoinShared, db_pool: sqlx::SqlitePool, volume: crate::GuildVolumes) {
     let http = ctx.http.clone();
     let cache = ctx.clone();
     let mut ticker = tokio::time::interval(Duration::from_secs(30));
@@ -242,6 +310,10 @@ pub async fn channel_scanner_loop(ctx: serenity::Context, shared: AutoJoinShared
 
         // Iterate over all cached guilds
         for guild_id in cache.cache.guilds() {
+            // Respect a recent manual /leave: do not barge back in immediately.
+            if scanner_paused(&shared, guild_id.get()) {
+                continue;
+            }
             // Step 1: collect channel/human info synchronously and drop the cache lock.
             let voice_channel_counts: Vec<_> = {
                 let Some(guild_data) = cache.cache.guild(guild_id) else { continue };
@@ -254,7 +326,12 @@ pub async fn channel_scanner_loop(ctx: serenity::Context, shared: AutoJoinShared
                             .voice_states
                             .values()
                             .filter(|vs| {
-                                vs.channel_id == Some(ch.id) && vs.user_id != bot_user_id
+                                vs.channel_id == Some(ch.id)
+                                    && vs.user_id != bot_user_id
+                                    && !guild_data
+                                        .members
+                                        .get(&vs.user_id)
+                                        .is_some_and(|m| m.user.bot)
                             })
                             .count();
                         if human_count > 0 {
@@ -415,7 +492,7 @@ pub async fn switch_to(
 /// joins don't trigger an LLM call (and TTS) every time.
 async fn speak_welcome(
     ctx: &serenity::Context,
-    data: &Data,
+    data: &AutoJoinRuntime,
     guild_id: serenity::GuildId,
     channel_id: serenity::ChannelId,
     user_name: &str,
@@ -433,8 +510,10 @@ async fn speak_welcome(
         last_welcome.insert(channel_id.get(), now);
     }
 
-    let phrase = if data.auto_join_welcome {
-        let db_sentences = database::select_all_sentence(&data.db_pool).await.unwrap_or_default();
+    let phrase = if data.welcome_enabled {
+        let db_sentences = llm::fetch_random_sentences(&data.db_pool, 30)
+            .await
+            .unwrap_or_default();
 
         // Prefer the LLM-generated welcome. If the LLM is configured but
         // returns an error (including garbage/invalid responses), do NOT fall
@@ -479,9 +558,12 @@ async fn speak_welcome(
             if h.current_channel().is_some() {
                 // Play the welcome through the centralized playback path so the
                 // bot self-demutes/self-untimeouts and the user-set volume applies.
+                let path_for_cleanup = tts_result.file_path.clone();
                 let source = songbird::input::File::new(tts_result.file_path.clone());
-                crate::play_with_volume(ctx, &mut h, source.into(), &data.volume, guild_id).await;
-                let vol = *data.volume.lock().unwrap();
+                let track = crate::play_with_volume(ctx, &mut h, source.into(), &data.volume, guild_id).await;
+                crate::attach_temp_cleanup(&track, &path_for_cleanup);
+                crate::register_track_meta(&track, phrase.clone(), "Google");
+                let vol = crate::guild_volume(&data.volume, guild_id);
                 log::info!("auto_join: playing welcome for {} (effect: {}, volume: {}): {}", user_name, effect, vol, phrase);
             }
         }
@@ -522,7 +604,7 @@ async fn speak_here_i_am_impl(
     ctx: &serenity::Context,
     shared: &AutoJoinShared,
     db_pool: &sqlx::SqlitePool,
-    volume: &std::sync::Arc<std::sync::Mutex<f32>>,
+    volume: &crate::GuildVolumes,
     guild_id: serenity::GuildId,
     channel_id: serenity::ChannelId,
 ) {
@@ -544,7 +626,9 @@ async fn speak_here_i_am_impl(
     }
 
     let phrase = {
-        let db_sentences = database::select_all_sentence(db_pool).await.unwrap_or_default();
+        let db_sentences = llm::fetch_random_sentences(db_pool, 30)
+            .await
+            .unwrap_or_default();
 
         // Prefer the LLM-generated announcement. If the LLM is configured but
         // returns an error (including garbage/invalid responses), do NOT fall
@@ -586,9 +670,12 @@ async fn speak_here_i_am_impl(
             if h.current_channel().is_some() {
                 // Play the announcement through the centralized playback path so
                 // the bot self-demutes/self-untimeouts and the user-set volume applies.
+                let path_for_cleanup = tts_result.file_path.clone();
                 let source = songbird::input::File::new(tts_result.file_path.clone());
-                crate::play_with_volume(ctx, &mut h, source.into(), volume, guild_id).await;
-                let vol = *volume.lock().unwrap();
+                let track = crate::play_with_volume(ctx, &mut h, source.into(), volume, guild_id).await;
+                crate::attach_temp_cleanup(&track, &path_for_cleanup);
+                crate::register_track_meta(&track, phrase.clone(), "Google");
+                let vol = crate::guild_volume(volume, guild_id);
                 log::info!("auto_join: playing here-i-am (volume: {}): {}", vol, phrase);
             }
         }
@@ -600,7 +687,7 @@ async fn speak_here_i_am_impl(
 /// LLM. Mirrors `speak_welcome` but biases the LLM towards cheeky insults.
 async fn speak_goodbye(
     ctx: &serenity::Context,
-    data: &Data,
+    data: &AutoJoinRuntime,
     guild_id: serenity::GuildId,
     channel_id: serenity::ChannelId,
     user_name: &str,
@@ -618,7 +705,9 @@ async fn speak_goodbye(
         last_goodbye.insert(channel_id.get(), now);
     }
 
-    let db_sentences = database::select_all_sentence(&data.db_pool).await.unwrap_or_default();
+    let db_sentences = llm::fetch_random_sentences(&data.db_pool, 30)
+        .await
+        .unwrap_or_default();
 
     // Prefer LLM insult. If the LLM is configured but returns an error
     // (including garbage/invalid responses), do NOT fall back to a random
@@ -658,11 +747,151 @@ async fn speak_goodbye(
             if h.current_channel().is_some() {
                 // Play the goodbye through the centralized playback path so the
                 // bot self-demutes/self-untimeouts and the user-set volume applies.
+                let path_for_cleanup = tts_result.file_path.clone();
                 let source = songbird::input::File::new(tts_result.file_path.clone());
-                crate::play_with_volume(ctx, &mut h, source.into(), &data.volume, guild_id).await;
-                let vol = *data.volume.lock().unwrap();
+                let track = crate::play_with_volume(ctx, &mut h, source.into(), &data.volume, guild_id).await;
+                crate::attach_temp_cleanup(&track, &path_for_cleanup);
+                crate::register_track_meta(&track, phrase.clone(), "Google");
+                let vol = crate::guild_volume(&data.volume, guild_id);
                 log::info!("auto_join: playing goodbye for {} (volume: {}): {}", user_name, vol, phrase);
             }
+        }
+    }
+}
+
+/// Optional join-to-create lobby channel id (TEMP_VOICE_CREATE_CHANNEL_ID).
+pub fn temp_voice_lobby() -> Option<serenity::ChannelId> {
+    std::env::var("TEMP_VOICE_CREATE_CHANNEL_ID")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|id| *id != 0)
+        .map(serenity::ChannelId::new)
+}
+
+static TEMP_VOICE_CHANNELS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<u64, u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Handle join-to-create temporary voice channels. Spawned off the event
+/// handler so REST calls never stall the gateway.
+pub fn spawn_temp_voice_update(
+    ctx: serenity::Context,
+    old: Option<serenity::VoiceState>,
+    new: serenity::VoiceState,
+) {
+    tokio::spawn(async move {
+        handle_temp_voice_update_inner(&ctx, old.as_ref(), &new).await;
+    });
+}
+
+async fn handle_temp_voice_update_inner(
+    ctx: &serenity::Context,
+    old: Option<&serenity::VoiceState>,
+    new: &serenity::VoiceState,
+) {
+    let Some(lobby) = temp_voice_lobby() else {
+        return;
+    };
+    let Some(guild_id) = new.guild_id else { return };
+    if new.user_id == ctx.cache.current_user().id {
+        return;
+    }
+    if ctx.cache.user(new.user_id).is_some_and(|u| u.bot) {
+        return;
+    }
+
+    let old_channel = old.and_then(|o| o.channel_id);
+
+    // Joined the lobby: create a room and move the user into it.
+    if new.channel_id == Some(lobby) && old_channel != Some(lobby) {
+        let (display_name, parent_id) = {
+            let Some(guild) = ctx.cache.guild(guild_id) else { return };
+            let name = guild
+                .members
+                .get(&new.user_id)
+                .map(|m| m.nick.clone().unwrap_or_else(|| m.user.name.clone()))
+                .or_else(|| ctx.cache.user(new.user_id).map(|u| u.name.clone()))
+                .unwrap_or_else(|| "Room".to_string());
+            let parent = guild.channels.get(&lobby).and_then(|c| c.parent_id);
+            (name, parent)
+        };
+        let room_name: String = display_name.chars().take(90).collect();
+        let mut builder = serenity::builder::CreateChannel::new(format!("🔊 {}", room_name))
+            .kind(serenity::ChannelType::Voice);
+        if let Some(parent) = parent_id {
+            builder = builder.category(parent);
+        }
+        match guild_id.create_channel(&ctx.http, builder).await {
+            Ok(channel) => {
+                TEMP_VOICE_CHANNELS
+                    .lock()
+                    .unwrap()
+                    .insert(channel.id.get(), guild_id.get());
+                log::info!(
+                    "temp_voice: created channel {} ({}) for user {}",
+                    channel.id,
+                    channel.name,
+                    new.user_id
+                );
+                let edit = serenity::builder::EditMember::new().voice_channel(channel.id);
+                if let Err(e) = ctx
+                    .http
+                    .edit_member(guild_id, new.user_id, &edit, Some("Temp voice room"))
+                    .await
+                {
+                    log::warn!(
+                        "temp_voice: failed to move user {} into {}: {}",
+                        new.user_id,
+                        channel.id,
+                        e
+                    );
+                }
+            }
+            Err(e) => {
+                log::warn!(
+                    "temp_voice: failed to create room for {} in guild {}: {}",
+                    new.user_id,
+                    guild_id,
+                    e
+                );
+            }
+        }
+    }
+
+    // Left a temporary room: delete it once it is empty.
+    if let Some(left) = old_channel {
+        let is_temp = TEMP_VOICE_CHANNELS.lock().unwrap().contains_key(&left.get());
+        if is_temp && new.channel_id != Some(left) {
+            let ctx_clone = ctx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let empty = ctx_clone
+                    .cache
+                    .guild(guild_id)
+                    .map(|g| {
+                        g.voice_states
+                            .values()
+                            .filter(|vs| {
+                                vs.channel_id == Some(left)
+                                    && vs.user_id != ctx_clone.cache.current_user().id
+                                    && !ctx_clone
+                                        .cache
+                                        .user(vs.user_id)
+                                        .is_some_and(|u| u.bot)
+                            })
+                            .count()
+                            == 0
+                    })
+                    .unwrap_or(true);
+                if empty {
+                    TEMP_VOICE_CHANNELS.lock().unwrap().remove(&left.get());
+                    if let Err(e) = left.delete(&ctx_clone.http).await {
+                        log::warn!("temp_voice: failed to delete empty room {}: {}", left, e);
+                    } else {
+                        log::info!("temp_voice: deleted empty room {}", left);
+                    }
+                }
+            });
         }
     }
 }
