@@ -154,18 +154,42 @@ Repository secrets needed by the workflow: `DOCKERHUB_USERNAME` and
 | `/stop` | Stop the current playback |
 | `/speak <text> [voice] [effect]` | Synthesise and play text |
 | `/random [search] [voice] [effect]` | Play a random sentence, optionally filtered by text |
-| `/ask <question> [voice] [effect]` | Ask the LLM and speak the answer |
-| `/translate <text> <lang> [voice] [effect]` | Translate via LLM, then speak |
+| `/ask <question> [voice] [effect] [text_only] [web_search]` | Ask the LLM; speak the answer unless `text_only` is true. Conversation history is persisted per guild, and `web_search` can be toggled per request |
+| `/translate <text> <lang> [voice] [effect] [text_only]` | Translate via LLM, then speak (or reply in text with `text_only`) |
 | `/joke [voice] [effect]` | Fetch a random joke and speak it |
-| `/soundboard <search> [effect]` | Search MyInstants and play a chosen sound |
+| `/soundboard <search> [effect]` | Search MyInstants and guild uploads, play a sound; favorites shown first and last effect remembered |
+| `/soundupload <file> [name]`, `/soundpreview <search> [effect]`, `/soundcleanup [hours]` | Upload a local sound (validated size/format), preview an effect as an attachment, and clean old cached soundboard files (admin) |
 | `/audio <file>` | Play an uploaded audio file |
+| `/play <url>`, `/playnext <url>` | Play or queue a direct audio file, HTTP radio stream, HLS playlist, or (with `YTDLP_ENABLED=true`) yt-dlp link / text search |
+| `/musicsearch <query> [spotify]` | Search YouTube via yt-dlp, or Spotify metadata when configured |
+| `/playlist <urls>` | Queue a YouTube/Spotify playlist or comma/newline-separated URLs |
+| `/queue`, `/skip`, `/pause`, `/resume`, `/nowplaying` | Show and control playback |
+| `/loop <off\|track\|queue>` | Set the queue loop mode |
+| `/queue-remove <position>`, `/queue-clear`, `/queue-shuffle` | Manage the upcoming queue |
 | `/volume <0-100>` | Set playback volume |
+| `/ping`, `/health` | Latency and runtime metrics |
 | `/stats` | Database, cache, CPU/RAM, uptime, LLM chain size |
 | `/help` | Interactive, categorised help |
+| `/nickname @user [nickname]`, `/tempnick @user <nickname> <minutes>` | Rename a member, or rename temporarily and restore automatically |
+| `/move @user <channel>`, `/disconnect @user`, `/move-all <from> <to> [confirm]` | Move or disconnect voice members; mass-move requires confirmation |
+| `/voicemute @user [enabled] [minutes]`, `/voicedeaf @user [enabled] [minutes]` | Server-mute/deafen a member in voice, optionally with an expiry |
+| `/movebot [channel]` | Move the bot to a voice channel, or back to the previous one |
+| `/allow @user\|@role [hours]`, `/deny @user\|@role`, `/access-list [page]` | Manage per-guild bot access (with optional expiry) |
+| `/eavesdrop`, `/eavesdrop-exclude [channel] [exclude]`, `/tempvoice <action>` | Per-guild eavesdrop and temporary-room controls |
 | `/createvoice`, `/myvoices`, `/deletevoice` | Voice cloning (see below) |
-| `/enable`, `/disable` | Toggle voice eavesdropping at runtime |
+| `/poll <question> <options> [duration_minutes]` | Create a persistent button poll (2-10 options separated by `\|`, `;` or newlines); results update on vote and at expiry |
+| `/remind <when> <text> [private] [voice] [effect]`, `/reminders`, `/remind-cancel <id>` | Persistent reminders (`30s`, `10m`, `2h`, `1d`, `1h30m`) delivered as text or optionally spoken in the user's voice channel |
+| `/schedule <when> <message> [recurrence] [channel]`, `/schedules`, `/schedule-cancel <id>` | Persistent channel messages scheduled once, daily or weekly (admin only, guild timezone offset) |
+| `/define <term>` | Dictionary lookup via dictionaryapi.dev (cached) with LLM fallback |
+| `/uptime` | Show bot uptime |
+| `/reset-chat` | Clear the persisted LLM conversation history |
+| `/settings` | Show effective per-guild settings |
 | `/restart`, `/rename`, `/avatar` | Admin only, home guild only |
 | `/clone @user <name>` | Owner-only command (server owner or `ADMIN_ID`; hidden from non-admins in Discord): record a user live and clone their voice |
+
+Right-click a user → Apps also exposes `Rename user`, `Move user` and
+`Disconnect user`. Right-click a message → Apps → `Translate message`
+translates the message as text (no voice required) to `TRANSLATE_REPLY_TARGET`.
 
 Every audio command accepts `effect=none|chipmunk|demon|woman|random` and an
 optional voice; `random` picks a real effect (or none) uniformly.
@@ -188,8 +212,19 @@ of a random speaker in its channel (Songbird voice receive), transcribes it with
 the fish.audio ASR endpoint, and sends the transcript plus username to the LLM so
 the roast reacts to what was actually said. Without a fish.audio key it still
 comments, based on the username alone. The interval is randomised between
-`VOICE_EAVESDROP_MIN_SECS` and `VOICE_EAVESDROP_MAX_SECS`, and `/enable` /
-`/disable` flip it without a restart.
+`VOICE_EAVESDROP_MIN_SECS` and `VOICE_EAVESDROP_MAX_SECS`. The toggle is stored
+per guild in SQLite; `/enable` and `/disable` change it without a restart, and
+`/eavesdrop-exclude` removes specific voice channels from eavesdropping. The bot
+posts a short announcement in a channel the first time it starts listening
+there.
+
+### Temporary voice rooms (optional)
+
+Set `TEMP_VOICE_CREATE_CHANNEL_ID` to a lobby voice channel: joining it creates
+a private temporary room owned by the user. Rooms are persisted in SQLite,
+restored or cleaned up on startup, and limited by `TEMP_VOICE_MAX_ACTIVE`
+(default 1) and `TEMP_VOICE_COOLDOWN_SECS` (default 30). Owners manage their room
+with `/tempvoice` (`rename`, `lock`, `unlock`, `limit`, `kick`, `delete`).
 
 ### Self-healing
 
@@ -279,7 +314,11 @@ variable; the highlights:
 | `LLM_GROW_STEPS` | steps of the token-grow ladder on truncated answers |
 | `AUTO_JOIN_*` | automatic join / welcome / goodbye / here-I-am / idle disconnect |
 | `VOICE_EAVESDROP_*` | eavesdrop switch and interval |
+| `TEMP_VOICE_CREATE_CHANNEL_ID`, `TEMP_VOICE_MAX_ACTIVE`, `TEMP_VOICE_COOLDOWN_SECS` | temporary voice rooms and anti-spam limits |
 | `FISH_AUDIO_*`, `VOICECLONE_SHARED_OWNER` | voice cloning |
+| `YTDLP_ENABLED`, `YTDLP_PATH`, `MUSIC_PLAYLIST_MAX`, `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` | radio/HLS, YouTube/Spotify search and playlists |
+| `SOUNDBOARD_UPLOAD_MAX_MB`, `SOUNDBOARD_UPLOAD_DIR` | soundboard local uploads |
+| `SCHEDULER_UTC_OFFSET_MINUTES`, `SCHEDULE_MAX_PER_GUILD` | scheduled messages timezone and per-guild limit |
 
 Nothing in the repository contains credentials: `.env`, `.env.telegram`,
 `config/` and `audios/` are git-ignored, and the workflow reads Docker Hub
