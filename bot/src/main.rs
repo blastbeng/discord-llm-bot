@@ -5933,15 +5933,6 @@ async fn nickname(
         .await?;
         return Ok(());
     }
-    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MANAGE_NICKNAMES).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(&lang.moderator_missing_permissions)
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
     if hierarchy_blocked(ctx, guild_id, user.id).await? {
         return Ok(());
     }
@@ -5990,22 +5981,6 @@ async fn rename_user(
         ctx.send(
             poise::CreateReply::default()
                 .content(&lang.member_missing_permissions)
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
-    if !member_has_guild_permissions(
-        ctx.serenity_context(),
-        guild_id,
-        ctx.author().id,
-        serenity::Permissions::MANAGE_NICKNAMES,
-    )
-    .await
-    {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(&lang.moderator_missing_permissions)
                 .ephemeral(true),
         )
         .await?;
@@ -6097,18 +6072,6 @@ async fn move_user(
         .await?;
         return Ok(());
     }
-    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(&lang.moderator_missing_permissions)
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
-    if hierarchy_blocked(ctx, guild_id, user.id).await? {
-        return Ok(());
-    }
     let message = move_member_to_voice(
         ctx.cache(),
         ctx.http(),
@@ -6155,19 +6118,6 @@ async fn move_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<(), Er
         .await?;
         return Ok(());
     }
-    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(&lang.moderator_missing_permissions)
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
-    if hierarchy_blocked(ctx, guild_id, user.id).await? {
-        return Ok(());
-    }
-
     let state = {
         ctx.cache().guild(guild_id).map(|guild| {
             let in_voice = guild
@@ -6317,18 +6267,6 @@ async fn disconnect_user(
         .await?;
         return Ok(());
     }
-    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(&lang.moderator_missing_permissions)
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
-    if hierarchy_blocked(ctx, guild_id, user.id).await? {
-        return Ok(());
-    }
     let message =
         disconnect_member_from_voice(ctx.cache(), ctx.http(), &lang, guild_id, user.id).await;
     ctx.send(
@@ -6372,18 +6310,6 @@ async fn disconnect_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<
                 .ephemeral(true),
         )
         .await?;
-        return Ok(());
-    }
-    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(&lang.moderator_missing_permissions)
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
-    if hierarchy_blocked(ctx, guild_id, user.id).await? {
         return Ok(());
     }
     let message =
@@ -6436,11 +6362,6 @@ async fn move_all(
         reply_error(ctx, lang.member_missing_permissions.clone()).await;
         return Ok(());
     }
-    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
-        reply_error(ctx, lang.moderator_missing_permissions.clone()).await;
-        return Ok(());
-    }
-
     let bot_id = ctx.cache().current_user().id;
     let targets: Option<Vec<serenity::UserId>> = ctx.guild().map(|guild| {
         guild
@@ -6479,15 +6400,6 @@ async fn move_all(
     for (index, target_id) in targets.into_iter().enumerate() {
         if index > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-        if bot_outranks_member(ctx.serenity_context(), guild_id, target_id).await == Some(false) {
-            skipped += 1;
-            log::info!(
-                "move-all: skipping {} in guild {} (hierarchy)",
-                target_id,
-                guild_id
-            );
-            continue;
         }
         let edit = serenity::builder::EditMember::new().voice_channel(to.id);
         match ctx
@@ -6966,10 +6878,6 @@ async fn tempnick(
     .await
     {
         reply_error(ctx, lang.member_missing_permissions.clone()).await;
-        return Ok(());
-    }
-    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MANAGE_NICKNAMES).await {
-        reply_error(ctx, lang.moderator_missing_permissions.clone()).await;
         return Ok(());
     }
     if hierarchy_blocked(ctx, guild_id, user.id).await? {
@@ -13091,28 +12999,6 @@ async fn main() {
                                         serenity::CreateInteractionResponse::Message(
                                             serenity::CreateInteractionResponseMessage::new()
                                                 .content(&lang.member_missing_permissions)
-                                                .ephemeral(true),
-                                        ),
-                                    ).await;
-                                    return Ok(());
-                                }
-                                if !member_has_guild_permissions(ctx, guild_id, component.user.id, serenity::Permissions::MOVE_MEMBERS).await {
-                                    let _ = component.create_response(
-                                        ctx,
-                                        serenity::CreateInteractionResponse::Message(
-                                            serenity::CreateInteractionResponseMessage::new()
-                                                .content(&lang.moderator_missing_permissions)
-                                                .ephemeral(true),
-                                        ),
-                                    ).await;
-                                    return Ok(());
-                                }
-                                if bot_outranks_member(ctx, guild_id, target_id).await == Some(false) {
-                                    let _ = component.create_response(
-                                        ctx,
-                                        serenity::CreateInteractionResponse::Message(
-                                            serenity::CreateInteractionResponseMessage::new()
-                                                .content(&lang.member_hierarchy_error)
                                                 .ephemeral(true),
                                         ),
                                     ).await;
