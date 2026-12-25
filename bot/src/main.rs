@@ -951,6 +951,10 @@ fn validate_image_bytes(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
 // Smart Voice Client Management (ports Python's connect_bot_by_voice_client)
 // ============================================================================
 
+type ActiveTextChannels = std::sync::Arc<
+    std::sync::Mutex<std::collections::HashMap<(u64, u64), (u64, std::time::Instant)>>,
+>;
+
 #[derive(Debug)]
 // Data stored in the bot's context
 pub struct Data {
@@ -996,9 +1000,7 @@ pub struct Data {
     /// with value (channel_id, last_seen). Used to show context-menu pickers in
     /// a channel the user is actually looking at instead of a voice channel's
     /// built-in text chat.
-    pub active_text_channels: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<(u64, u64), (u64, std::time::Instant)>>,
-    >,
+    pub active_text_channels: ActiveTextChannels,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -5691,16 +5693,12 @@ fn note_user_active_channel(
         let Ok(mut guard) = data.active_text_channels.lock() else {
             return;
         };
-        let should_persist = match guard.get(&key) {
+        let should_persist = !matches!(
+            guard.get(&key),
             Some((known_channel, last_seen))
                 if *known_channel == channel_id.get()
-                    && now.duration_since(*last_seen)
-                        < std::time::Duration::from_secs(300) =>
-            {
-                false
-            }
-            _ => true,
-        };
+                    && now.duration_since(*last_seen) < std::time::Duration::from_secs(300)
+        );
         guard.insert(key, (channel_id.get(), now));
         should_persist
     };
@@ -6211,11 +6209,8 @@ async fn move_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<(), Er
     // chat, which is usually hidden while the user is in voice. Prefer the
     // user's last active text channel, then a DM, and only fall back to the
     // interaction channel when neither is available.
-    let invoked_from_text_channel = cache_active_chat_channel(
-        &ctx.serenity_context().cache,
-        guild_id,
-        ctx.channel_id(),
-    );
+    let invoked_from_text_channel =
+        cache_active_chat_channel(&ctx.serenity_context().cache, guild_id, ctx.channel_id());
     if !invoked_from_text_channel {
         if let Some(active_channel) = resolve_user_active_channel(
             ctx.serenity_context(),
@@ -6237,15 +6232,13 @@ async fn move_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<(), Er
                     .await
                 {
                     Ok(_) => {
-                        let info = lang
-                            .member_move_picker_sent_in
-                            .replacen("{}", &format!("<#{}>", active_channel.get()), 1);
-                        ctx.send(
-                            poise::CreateReply::default()
-                                .content(info)
-                                .ephemeral(true),
-                        )
-                        .await?;
+                        let info = lang.member_move_picker_sent_in.replacen(
+                            "{}",
+                            &format!("<#{}>", active_channel.get()),
+                            1,
+                        );
+                        ctx.send(poise::CreateReply::default().content(info).ephemeral(true))
+                            .await?;
                         return Ok(());
                     }
                     Err(e) => {
