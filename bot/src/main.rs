@@ -5390,8 +5390,6 @@ async fn tempvoice(
                         }) == Some(channel_id);
                         if !in_room {
                             Err(lang.member_not_in_voice.clone())
-                        } else if hierarchy_blocked(ctx, guild_id, target.id).await? {
-                            return Ok(());
                         } else {
                             let edit = serenity::builder::EditMember::new().disconnect_member();
                             match ctx
@@ -5647,121 +5645,6 @@ async fn bot_has_guild_permissions(
     member_has_guild_permissions(ctx, guild_id, bot_id, required).await
 }
 
-/// Whether the invoker has the required guild permission (owner and
-/// administrators always pass).
-async fn author_has_guild_permission(
-    ctx: Context<'_>,
-    guild_id: serenity::GuildId,
-    required: serenity::Permissions,
-) -> bool {
-    member_has_guild_permissions(ctx.serenity_context(), guild_id, ctx.author().id, required).await
-}
-
-/// Highest role position among a member's roles (including @everyone).
-fn highest_role_position(
-    roles: &std::collections::HashMap<serenity::RoleId, serenity::Role>,
-    member_roles: &[serenity::RoleId],
-    everyone_id: serenity::RoleId,
-) -> i64 {
-    member_roles
-        .iter()
-        .filter_map(|id| roles.get(id))
-        .map(|role| role.position as i64)
-        .chain(roles.get(&everyone_id).map(|role| role.position as i64))
-        .max()
-        .unwrap_or(0)
-}
-
-/// Whether the bot outranks the target member in the role hierarchy.
-/// Returns `None` when the target could not be resolved (let the action report
-/// the more specific "member not found" error).
-async fn bot_outranks_member(
-    ctx: &serenity::Context,
-    guild_id: serenity::GuildId,
-    target_id: serenity::UserId,
-) -> Option<bool> {
-    let bot_id = ctx.cache.current_user().id;
-    if bot_id == target_id {
-        return Some(true);
-    }
-    let cached = ctx.cache.guild(guild_id).map(|guild| {
-        (
-            Some(guild.owner_id),
-            guild.roles.clone(),
-            guild.members.get(&bot_id).cloned(),
-            guild.members.get(&target_id).cloned(),
-        )
-    });
-    let (owner_id, roles, bot_member, target_member) = match cached {
-        Some((owner, roles, bot_m, target_m)) => (owner, roles, bot_m, target_m),
-        None => {
-            let owner = ctx
-                .http
-                .get_guild(guild_id)
-                .await
-                .ok()
-                .map(|guild| guild.owner_id);
-            let roles = match ctx.http.get_guild_roles(guild_id).await {
-                Ok(roles) => roles.into_iter().map(|role| (role.id, role)).collect(),
-                Err(e) => {
-                    log::warn!("bot_outranks_member: role lookup failed: {}", e);
-                    return None;
-                }
-            };
-            let bot_member = ctx.http.get_member(guild_id, bot_id).await.ok();
-            let target_member = ctx.http.get_member(guild_id, target_id).await.ok();
-            (owner, roles, bot_member, target_member)
-        }
-    };
-    if owner_id == Some(bot_id) {
-        return Some(true);
-    }
-    if owner_id == Some(target_id) {
-        return Some(false);
-    }
-    let bot_member = match bot_member {
-        Some(member) => member,
-        None => match ctx.http.get_member(guild_id, bot_id).await {
-            Ok(member) => member,
-            Err(e) => {
-                log::warn!("bot_outranks_member: bot member lookup failed: {}", e);
-                return None;
-            }
-        },
-    };
-    let target_member = match target_member {
-        Some(member) => member,
-        None => match ctx.http.get_member(guild_id, target_id).await {
-            Ok(member) => member,
-            Err(_) => return None,
-        },
-    };
-    let everyone_id = serenity::RoleId::new(guild_id.get());
-    let bot_position = highest_role_position(&roles, &bot_member.roles, everyone_id);
-    let target_position = highest_role_position(&roles, &target_member.roles, everyone_id);
-    Some(bot_position > target_position)
-}
-
-/// Reply and return `true` when the bot cannot act on the target due to role
-/// hierarchy (the target is the owner or has a role at least as high as the bot).
-async fn hierarchy_blocked(
-    ctx: Context<'_>,
-    guild_id: serenity::GuildId,
-    target_id: serenity::UserId,
-) -> Result<bool, Error> {
-    let lang = ctx_lang(ctx).await;
-    if bot_outranks_member(ctx.serenity_context(), guild_id, target_id).await == Some(false) {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(&lang.member_hierarchy_error)
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 /// Map a Discord API error from a member action to a user-friendly language string.
 fn member_action_error(lang: &lang::Lang, error: &serenity::Error) -> String {
     let raw = error.to_string();
@@ -5933,9 +5816,6 @@ async fn nickname(
         .await?;
         return Ok(());
     }
-    if hierarchy_blocked(ctx, guild_id, user.id).await? {
-        return Ok(());
-    }
     let message = apply_member_nickname(
         ctx.http(),
         &lang,
@@ -5984,9 +5864,6 @@ async fn rename_user(
                 .ephemeral(true),
         )
         .await?;
-        return Ok(());
-    }
-    if hierarchy_blocked(poise::Context::Application(ctx), guild_id, user.id).await? {
         return Ok(());
     }
     let member = match guild_id.member(ctx.http(), user.id).await {
@@ -6487,13 +6364,6 @@ async fn voicemute(
         reply_error(ctx, lang.member_missing_permissions.clone()).await;
         return Ok(());
     }
-    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MUTE_MEMBERS).await {
-        reply_error(ctx, lang.moderator_missing_mute_permissions.clone()).await;
-        return Ok(());
-    }
-    if hierarchy_blocked(ctx, guild_id, user.id).await? {
-        return Ok(());
-    }
     let in_voice = ctx
         .guild()
         .and_then(|guild| {
@@ -6622,13 +6492,6 @@ async fn voicedeaf(
         reply_error(ctx, lang.member_missing_permissions.clone()).await;
         return Ok(());
     }
-    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::DEAFEN_MEMBERS).await {
-        reply_error(ctx, lang.moderator_missing_mute_permissions.clone()).await;
-        return Ok(());
-    }
-    if hierarchy_blocked(ctx, guild_id, user.id).await? {
-        return Ok(());
-    }
     let in_voice = ctx
         .guild()
         .and_then(|guild| {
@@ -6748,11 +6611,6 @@ async fn movebot(
         reply_error(ctx, lang.member_missing_permissions.clone()).await;
         return Ok(());
     }
-    if !author_has_guild_permission(ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
-        reply_error(ctx, lang.moderator_missing_permissions.clone()).await;
-        return Ok(());
-    }
-
     let bot_id = ctx.cache().current_user().id;
     let current = ctx
         .guild()
@@ -6878,9 +6736,6 @@ async fn tempnick(
     .await
     {
         reply_error(ctx, lang.member_missing_permissions.clone()).await;
-        return Ok(());
-    }
-    if hierarchy_blocked(ctx, guild_id, user.id).await? {
         return Ok(());
     }
     let original = match ctx.http().get_member(guild_id, user.id).await {
