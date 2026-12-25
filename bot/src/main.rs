@@ -992,6 +992,13 @@ pub struct Data {
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>>,
     pub last_llm_at:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>>,
+    /// Last text channel each user was active in, keyed by (guild_id, user_id)
+    /// with value (channel_id, last_seen). Used to show context-menu pickers in
+    /// a channel the user is actually looking at instead of a voice channel's
+    /// built-in text chat.
+    pub active_text_channels: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<(u64, u64), (u64, std::time::Instant)>>,
+    >,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -5634,6 +5641,150 @@ async fn member_has_guild_permissions(
     }
 }
 
+/// Whether a guild channel is a normal text chat (as opposed to a voice/stage
+/// channel, whose built-in text chat is usually hidden while the user is in
+/// voice and is therefore a poor place to show a picker).
+fn is_active_chat_channel(kind: serenity::ChannelType) -> bool {
+    matches!(
+        kind,
+        serenity::ChannelType::Text
+            | serenity::ChannelType::News
+            | serenity::ChannelType::PublicThread
+            | serenity::ChannelType::PrivateThread
+            | serenity::ChannelType::NewsThread
+    )
+}
+
+/// Whether the guild's cached channel is a normal text chat channel.
+fn cache_active_chat_channel(
+    cache: &serenity::Cache,
+    guild_id: serenity::GuildId,
+    channel_id: serenity::ChannelId,
+) -> bool {
+    cache
+        .guild(guild_id)
+        .and_then(|guild| {
+            guild
+                .channels
+                .get(&channel_id)
+                .map(|channel| is_active_chat_channel(channel.kind))
+        })
+        .unwrap_or(false)
+}
+
+/// Record that a user was active in a text channel (message, typing, command).
+/// Updates the in-memory tracker immediately and persists to SQLite, throttled
+/// when the channel did not change recently.
+fn note_user_active_channel(
+    data: &Data,
+    cache: &serenity::Cache,
+    guild_id: serenity::GuildId,
+    user_id: serenity::UserId,
+    channel_id: serenity::ChannelId,
+) {
+    if !cache_active_chat_channel(cache, guild_id, channel_id) {
+        return;
+    }
+    let key = (guild_id.get(), user_id.get());
+    let now = std::time::Instant::now();
+    let should_persist = {
+        let Ok(mut guard) = data.active_text_channels.lock() else {
+            return;
+        };
+        let should_persist = match guard.get(&key) {
+            Some((known_channel, last_seen))
+                if *known_channel == channel_id.get()
+                    && now.duration_since(*last_seen)
+                        < std::time::Duration::from_secs(300) =>
+            {
+                false
+            }
+            _ => true,
+        };
+        guard.insert(key, (channel_id.get(), now));
+        should_persist
+    };
+    if should_persist {
+        let pool = data.db_pool.clone();
+        tokio::spawn(async move {
+            if let Err(e) = database::save_user_active_channel(
+                &pool,
+                guild_id.get(),
+                user_id.get(),
+                channel_id.get(),
+            )
+            .await
+            {
+                log::debug!(
+                    "note_user_active_channel: failed to persist channel {}: {}",
+                    channel_id,
+                    e
+                );
+            }
+        });
+    }
+}
+
+/// Resolve the last text channel a user was active in for a guild, preferring
+/// the in-memory tracker and falling back to the persisted database row.
+async fn resolve_user_active_channel(
+    ctx: &serenity::Context,
+    data: &Data,
+    guild_id: serenity::GuildId,
+    user_id: serenity::UserId,
+) -> Option<serenity::ChannelId> {
+    let key = (guild_id.get(), user_id.get());
+    let in_memory = data
+        .active_text_channels
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&key).map(|(channel_id, _)| *channel_id));
+    if let Some(channel_id) = in_memory {
+        let channel_id = serenity::ChannelId::new(channel_id);
+        if cache_active_chat_channel(&ctx.cache, guild_id, channel_id) {
+            return Some(channel_id);
+        }
+    }
+    let persisted = database::get_user_active_channel(&data.db_pool, guild_id.get(), user_id.get())
+        .await
+        .ok()
+        .flatten()?;
+    let channel_id = serenity::ChannelId::new(persisted);
+    cache_active_chat_channel(&ctx.cache, guild_id, channel_id).then_some(channel_id)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MoveUserMenuData {
+    guild_id: Option<serenity::GuildId>,
+    target_id: serenity::UserId,
+    invoker_id: Option<serenity::UserId>,
+}
+
+/// Parse the custom id of a "Move user" picker. New pickers encode
+/// `move_user:<guild_id>:<target_id>:<invoker_id>` so they keep working in
+/// DMs and can be restricted to the user who opened the menu. The legacy
+/// single-id form `move_user:<target_id>` is still accepted.
+fn parse_move_user_custom_id(
+    id: &str,
+    component_guild_id: Option<serenity::GuildId>,
+) -> Option<MoveUserMenuData> {
+    let rest = id.strip_prefix("move_user:")?;
+    let parts: Vec<&str> = rest.split(':').collect();
+    match parts.as_slice() {
+        [target] => Some(MoveUserMenuData {
+            guild_id: component_guild_id,
+            target_id: serenity::UserId::new(target.parse().ok()?),
+            invoker_id: None,
+        }),
+        [guild, target, invoker] => Some(MoveUserMenuData {
+            guild_id: Some(serenity::GuildId::new(guild.parse().ok()?)).or(component_guild_id),
+            target_id: serenity::UserId::new(target.parse().ok()?),
+            invoker_id: Some(serenity::UserId::new(invoker.parse().ok()?)),
+        }),
+        _ => None,
+    }
+}
+
 /// Compute the bot's effective guild permissions from cache, falling back to
 /// a REST member+roles lookup when the cache lacks its member entry.
 async fn bot_has_guild_permissions(
@@ -6038,7 +6189,12 @@ async fn move_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<(), Er
     }
 
     let select = serenity::CreateSelectMenu::new(
-        format!("move_user:{}", user.id),
+        format!(
+            "move_user:{}:{}:{}",
+            guild_id.get(),
+            user.id.get(),
+            ctx.author().id.get()
+        ),
         serenity::CreateSelectMenuKind::Channel {
             channel_types: Some(vec![serenity::ChannelType::Voice]),
             default_channels: None,
@@ -6049,6 +6205,90 @@ async fn move_user_menu(ctx: Context<'_>, user: serenity::User) -> Result<(), Er
     let content = lang
         .member_move_select_channel
         .replacen("{}", &user.mention().to_string(), 1);
+
+    // Context menus opened from the member list of a voice channel are tied
+    // to that voice channel: an ephemeral reply lands in its built-in text
+    // chat, which is usually hidden while the user is in voice. Prefer the
+    // user's last active text channel, then a DM, and only fall back to the
+    // interaction channel when neither is available.
+    let invoked_from_text_channel = cache_active_chat_channel(
+        &ctx.serenity_context().cache,
+        guild_id,
+        ctx.channel_id(),
+    );
+    if !invoked_from_text_channel {
+        if let Some(active_channel) = resolve_user_active_channel(
+            ctx.serenity_context(),
+            ctx.data(),
+            guild_id,
+            ctx.author().id,
+        )
+        .await
+        {
+            if active_channel != ctx.channel_id() {
+                let picker_content = format!("{} {}", ctx.author().mention(), content);
+                match active_channel
+                    .send_message(
+                        ctx.serenity_context(),
+                        serenity::CreateMessage::new()
+                            .content(picker_content)
+                            .components(components.clone()),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        let info = lang
+                            .member_move_picker_sent_in
+                            .replacen("{}", &format!("<#{}>", active_channel.get()), 1);
+                        ctx.send(
+                            poise::CreateReply::default()
+                                .content(info)
+                                .ephemeral(true),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "move_user_menu: failed to send picker to active channel {} for user {}: {}",
+                            active_channel,
+                            ctx.author().id,
+                            e
+                        );
+                    }
+                }
+            }
+        }
+        match ctx
+            .author()
+            .id
+            .direct_message(
+                ctx.serenity_context(),
+                serenity::CreateMessage::new()
+                    .content(content.clone())
+                    .components(components.clone()),
+            )
+            .await
+        {
+            Ok(_) => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(&lang.member_move_picker_sent_dm)
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(e) => {
+                log::warn!(
+                    "move_user_menu: DM fallback failed for user {}: {}",
+                    ctx.author().id,
+                    e
+                );
+            }
+        }
+    }
+
     ctx.send(
         poise::CreateReply::default()
             .content(content)
@@ -7119,12 +7359,12 @@ fn component_action_details(
         };
         return (action, String::new());
     }
-    if let Some(target_id_str) = id.strip_prefix("move_user:") {
+    if let Some(menu) = parse_move_user_custom_id(id, component.guild_id) {
+        let guild_id = menu.guild_id.or(component.guild_id);
         let destination = match &component.data.kind {
             serenity::ComponentInteractionDataKind::ChannelSelect { values } => {
                 values.first().copied().and_then(|cid| {
-                    component
-                        .guild_id
+                    guild_id
                         .and_then(|gid| ctx.cache.guild(gid))
                         .and_then(|guild| {
                             guild.channels.get(&cid).map(|ch| format!("#{}", ch.name))
@@ -7134,11 +7374,7 @@ fn component_action_details(
             }
             _ => None,
         };
-        let target = target_id_str
-            .parse::<u64>()
-            .ok()
-            .map(serenity::UserId::new)
-            .and_then(|uid| member_display_name(ctx, component.guild_id, uid))
+        let target = member_display_name(ctx, guild_id, menu.target_id)
             .unwrap_or_else(|| lang.audit_user_fallback.clone());
         let details = match destination {
             Some(channel) => format!("{} → {}", target, channel),
@@ -7253,30 +7489,47 @@ async fn component_user_allowed(
     let Some(guild_id) = component.guild_id else {
         return false;
     };
-    if is_guild_admin(ctx, guild_id, component.user.id, component.member.as_ref()) {
-        return true;
-    }
-    let role_ids: Vec<u64> = if let Some(member) = &component.member {
-        member.roles.iter().map(|r| r.get()).collect()
-    } else {
-        ctx.cache
-            .guild(guild_id)
-            .and_then(|guild| {
-                guild
-                    .members
-                    .get(&component.user.id)
-                    .map(|m| m.roles.iter().map(|r| r.get()).collect())
-            })
-            .unwrap_or_default()
-    };
-    database::is_bot_user_allowed(
-        &data.db_pool,
-        guild_id.get(),
-        component.user.id.get(),
-        &role_ids,
+    component_user_allowed_in_guild(
+        ctx,
+        data,
+        guild_id,
+        component.user.id,
+        component.member.as_ref(),
     )
     .await
-    .unwrap_or(false)
+}
+
+/// Allowlist check for a component interaction using an explicit guild/user.
+/// Used for DM interactions where `component.guild_id` is absent and the guild
+/// is carried in the custom id instead.
+async fn component_user_allowed_in_guild(
+    ctx: &serenity::Context,
+    data: &Data,
+    guild_id: serenity::GuildId,
+    user_id: serenity::UserId,
+    member: Option<&serenity::Member>,
+) -> bool {
+    let cached_member = ctx
+        .cache
+        .guild(guild_id)
+        .and_then(|guild| guild.members.get(&user_id).cloned());
+    let owned_member = match member {
+        Some(member) => Some(member.clone()),
+        None => match cached_member {
+            Some(cached) => Some(cached),
+            None => guild_id.member(&ctx.http, user_id).await.ok(),
+        },
+    };
+    let Some(member) = owned_member else {
+        return false;
+    };
+    if is_guild_admin(ctx, guild_id, user_id, Some(&member)) {
+        return true;
+    }
+    let role_ids: Vec<u64> = member.roles.iter().map(|role| role.get()).collect();
+    database::is_bot_user_allowed(&data.db_pool, guild_id.get(), user_id.get(), &role_ids)
+        .await
+        .unwrap_or(false)
 }
 
 /// Format slash command options into readable lines (no IDs).
@@ -7525,6 +7778,13 @@ async fn command_check(ctx: Context<'_>) -> Result<bool, Error> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(false);
     };
+    note_user_active_channel(
+        ctx.data(),
+        &ctx.serenity_context().cache,
+        guild_id,
+        ctx.author().id,
+        ctx.channel_id(),
+    );
     let command_name = ctx.command().name.as_str();
     if command_name == "allow" || command_name == "deny" {
         return Ok(true);
@@ -11999,6 +12259,37 @@ async fn main() {
                             log::error!("Failed to sync commands for guild {}: {}", guild.id, e);
                         }
                     }
+                    // Remember the last text channel each user is active in so
+                    // context-menu pickers can be shown where the user is
+                    // actually looking instead of a voice channel's text chat.
+                    if let serenity::FullEvent::Message { new_message } = event {
+                        if let Some(guild_id) = new_message.guild_id {
+                            if !new_message.author.bot {
+                                note_user_active_channel(
+                                    data,
+                                    &ctx.cache,
+                                    guild_id,
+                                    new_message.author.id,
+                                    new_message.channel_id,
+                                );
+                            }
+                        }
+                    }
+                    if let serenity::FullEvent::TypingStart { event: typing } = event {
+                        if let Some(guild_id) = typing.guild_id {
+                            let from_bot =
+                                typing.member.as_ref().is_some_and(|member| member.user.bot);
+                            if !from_bot {
+                                note_user_active_channel(
+                                    data,
+                                    &ctx.cache,
+                                    guild_id,
+                                    typing.user_id,
+                                    typing.channel_id,
+                                );
+                            }
+                        }
+                    }
                     // Voice state handling (auto-join, welcome/goodbye and
                     // join-to-create rooms) is spawned so the gateway event
                     // handler never blocks on HTTP/LLM/TTS.
@@ -12021,17 +12312,46 @@ async fn main() {
                         );
                     }
                     if let serenity::FullEvent::InteractionCreate { interaction: serenity::Interaction::Component(component) } = event {
-                            let lang = lang_for_guild(data, component.guild_id).await;
-                            let allowed = component_user_allowed(ctx, data, component).await;
+                            // "Move user" pickers can live in DMs, where
+                            // component.guild_id is None but the guild id is
+                            // encoded in the custom id.
+                            let move_menu = parse_move_user_custom_id(
+                                &component.data.custom_id,
+                                component.guild_id,
+                            );
+                            let effective_guild_id = component.guild_id.or_else(|| {
+                                move_menu.as_ref().and_then(|menu| menu.guild_id)
+                            });
+                            let lang = lang_for_guild(data, effective_guild_id).await;
+                            let allowed = if component.guild_id.is_some() {
+                                component_user_allowed(ctx, data, component).await
+                            } else if let Some(menu) = &move_menu {
+                                match menu.guild_id {
+                                    Some(guild_id) => {
+                                        component_user_allowed_in_guild(
+                                            ctx,
+                                            data,
+                                            guild_id,
+                                            component.user.id,
+                                            None,
+                                        )
+                                        .await
+                                    }
+                                    None => false,
+                                }
+                            } else {
+                                false
+                            };
                             log_component_usage(data, &lang, ctx, component, allowed);
                             if !allowed {
+                                let mut response = serenity::CreateInteractionResponseMessage::new()
+                                    .content(&lang.bot_access_denied);
+                                if component.guild_id.is_some() {
+                                    response = response.ephemeral(true);
+                                }
                                 let _ = component.create_response(
                                     ctx,
-                                    serenity::CreateInteractionResponse::Message(
-                                        serenity::CreateInteractionResponseMessage::new()
-                                            .content(&lang.bot_access_denied)
-                                            .ephemeral(true),
-                                    ),
+                                    serenity::CreateInteractionResponse::Message(response),
                                 ).await;
                                 return Ok(());
                             }
@@ -12834,28 +13154,33 @@ async fn main() {
                                     }
                                     _ => {}
                                 }
-                            } else if let Some(target_id_str) = component.data.custom_id.strip_prefix("move_user:") {
-                                let Some(guild_id) = component.guild_id else { return Ok(()); };
-                                let Ok(target_id_u64) = target_id_str.parse::<u64>() else {
-                                    let _ = component.create_response(
-                                        ctx,
-                                        serenity::CreateInteractionResponse::Message(
-                                            serenity::CreateInteractionResponseMessage::new()
-                                                .content(&lang.discord_api_error)
-                                                .ephemeral(true),
-                                        ),
-                                    ).await;
-                                    return Ok(());
-                                };
-                                let target_id = serenity::UserId::new(target_id_u64);
+                            } else if let Some(menu) = parse_move_user_custom_id(&component.data.custom_id, component.guild_id) {
+                                let Some(guild_id) = menu.guild_id else { return Ok(()); };
+                                let in_dm = component.guild_id.is_none();
+                                if let Some(invoker_id) = menu.invoker_id {
+                                    if component.user.id != invoker_id {
+                                        let mut response = serenity::CreateInteractionResponseMessage::new()
+                                            .content(&lang.member_menu_not_for_you);
+                                        if !in_dm {
+                                            response = response.ephemeral(true);
+                                        }
+                                        let _ = component.create_response(
+                                            ctx,
+                                            serenity::CreateInteractionResponse::Message(response),
+                                        ).await;
+                                        return Ok(());
+                                    }
+                                }
+                                let target_id = menu.target_id;
                                 if !bot_has_guild_permissions(ctx, guild_id, serenity::Permissions::MOVE_MEMBERS).await {
+                                    let mut response = serenity::CreateInteractionResponseMessage::new()
+                                        .content(&lang.member_missing_permissions);
+                                    if !in_dm {
+                                        response = response.ephemeral(true);
+                                    }
                                     let _ = component.create_response(
                                         ctx,
-                                        serenity::CreateInteractionResponse::Message(
-                                            serenity::CreateInteractionResponseMessage::new()
-                                                .content(&lang.member_missing_permissions)
-                                                .ephemeral(true),
-                                        ),
+                                        serenity::CreateInteractionResponse::Message(response),
                                     ).await;
                                     return Ok(());
                                 }
@@ -13026,6 +13351,7 @@ async fn main() {
                     command_log_channel_id,
                     last_tts_at: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                     last_llm_at: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                    active_text_channels: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 })
             })
         })

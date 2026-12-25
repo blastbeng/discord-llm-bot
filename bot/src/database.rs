@@ -331,6 +331,21 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // Last text channel each user was active in, so context-menu pickers can
+    // be shown in a channel the user is actually looking at instead of a
+    // voice channel's hidden text chat. Persisted to survive restarts.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS user_active_channels (
+            guild_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, user_id)
+        )",
+    )
+    .execute(pool)
+    .await?;
+
     // Migrate legacy Python bot tables that only had id + sentence columns.
     // SQLite doesn't support ADD COLUMN IF NOT EXISTS, so we check
     // PRAGMA table_info and add columns conditionally.
@@ -1800,6 +1815,49 @@ pub async fn cancel_scheduled_message(
     Ok(result.rows_affected() > 0)
 }
 
+/// Persist the last text channel a user was active in for a guild.
+pub async fn save_user_active_channel(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+    channel_id: u64,
+) -> Result<(), sqlx::Error> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    sqlx::query(
+        "INSERT INTO user_active_channels (guild_id, user_id, channel_id, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(guild_id, user_id) DO UPDATE SET
+            channel_id = excluded.channel_id,
+            updated_at = excluded.updated_at",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .bind(channel_id.to_string())
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Fetch the last persisted active text channel for a user in a guild.
+pub async fn get_user_active_channel(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+) -> Result<Option<u64>, sqlx::Error> {
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT channel_id FROM user_active_channels WHERE guild_id = ? AND user_id = ?",
+    )
+    .bind(guild_id.to_string())
+    .bind(user_id.to_string())
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|value| value.parse::<u64>().ok()))
+}
+
 /// Get comprehensive database statistics
 pub async fn get_db_statistics(pool: &SqlitePool) -> Result<String, sqlx::Error> {
     // Fetch various metrics from the database
@@ -2237,5 +2295,28 @@ mod tests {
             .iter()
             .all(|r| r.id != first));
         assert_eq!(count_pending_reminders(&pool, 1, 42).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn active_channel_roundtrip_and_update() {
+        let pool = test_pool().await;
+        assert_eq!(get_user_active_channel(&pool, 1, 42).await.unwrap(), None);
+        save_user_active_channel(&pool, 1, 42, 100).await.unwrap();
+        assert_eq!(
+            get_user_active_channel(&pool, 1, 42).await.unwrap(),
+            Some(100)
+        );
+        // Updating replaces the stored channel; other guild/user keys are independent.
+        save_user_active_channel(&pool, 1, 42, 101).await.unwrap();
+        save_user_active_channel(&pool, 1, 43, 200).await.unwrap();
+        assert_eq!(
+            get_user_active_channel(&pool, 1, 42).await.unwrap(),
+            Some(101)
+        );
+        assert_eq!(
+            get_user_active_channel(&pool, 1, 43).await.unwrap(),
+            Some(200)
+        );
+        assert_eq!(get_user_active_channel(&pool, 2, 42).await.unwrap(), None);
     }
 }
